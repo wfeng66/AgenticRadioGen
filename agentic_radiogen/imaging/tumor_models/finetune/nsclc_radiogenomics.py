@@ -101,6 +101,10 @@ def discover_nsclc_cases(
             enabled=True,
         )
 
+    # Global SEG index (NBIA metadata.csv + folder-name heuristics). Only ~144/211
+    # subjects have DICOM-SEG; AMC-* often have CT/PET only (AIM ≠ pixel mask).
+    seg_index = build_seg_index(root, verbose=verbose)
+
     patients = sorted(
         p for p in root.iterdir() if p.is_dir() and _PATIENT_RE.match(p.name)
     )
@@ -119,7 +123,11 @@ def discover_nsclc_cases(
         force_retry = pid in prev_skips or pid.upper() in {k.upper() for k in prev_skips}
         try:
             pair, status = _ensure_patient_pair(
-                patient, cache=cache, verbose=verbose, force_retry=force_retry
+                patient,
+                cache=cache,
+                verbose=verbose,
+                force_retry=force_retry,
+                seg_entries=seg_index.get(pid.upper(), []),
             )
         except Exception as exc:
             skipped += 1
@@ -225,6 +233,7 @@ def _ensure_patient_pair(
     cache: Path,
     verbose: bool,
     force_retry: bool = False,
+    seg_entries: list[dict] | None = None,
 ) -> tuple[CasePair | None, str]:
     out_dir = cache / patient.name
     image_path = out_dir / "image.nii.gz"
@@ -245,9 +254,12 @@ def _ensure_patient_pair(
     elif image_path.is_file() or label_path.is_file():
         _clear_patient_cache(out_dir)
 
-    ct_dir, seg_path = _select_ct_and_seg(patient)
+    ct_dir, seg_path = _select_ct_and_seg(patient, seg_entries=seg_entries or [])
     if seg_path is None:
-        raise FileNotFoundError("no DICOM-SEG annotation for this patient")
+        raise FileNotFoundError(
+            "no DICOM-SEG annotation for this patient "
+            "(AIM semantic XML is not a pixel mask; only ~144/211 subjects have SEG)"
+        )
     if ct_dir is None:
         raise FileNotFoundError("SEG present but could not pair to a CT series")
 
@@ -272,41 +284,277 @@ def _ensure_patient_pair(
     )
 
 
-def _select_ct_and_seg(patient: Path) -> tuple[Path | None, Path | None]:
-    series_dirs = _iter_series_dirs(patient)
-    by_uid: dict[str, Path] = {}
-    segs: list[tuple[Path, str]] = []  # (seg_file, referenced_ct_uid)
-    ct_dirs: list[Path] = []
+def build_seg_index(root: Path, *, verbose: bool = True) -> dict[str, list[dict]]:
+    """Map PATIENT_ID → [{series_uid, series_dir, source}, ...].
 
-    for series in series_dirs:
-        mod, series_uid, first_dcm = _peek_series(series)
-        if series_uid:
-            by_uid[series_uid] = series
-        if mod == "SEG" and first_dcm is not None:
-            ref = _referenced_ct_series_uid(first_dcm)
-            segs.append((first_dcm, ref or ""))
-        elif mod == "CT":
-            ct_dirs.append(series)
+    Sources (in order):
+    1. NBIA ``metadata.csv`` / similar (Modality=SEG) under root or parents
+    2. Series folders whose names look like SEG / Segmentation
+    """
+    index: dict[str, list[dict]] = {}
+    if verbose:
+        log(
+            f"[finetune:nsclc] Building SEG index under {root} "
+            "(metadata.csv + SEG folder names)…",
+            enabled=True,
+        )
+    uid_map = _build_series_uid_path_map(root)
+    csv_hits = 0
+    for csv_path in _annotation_csv_candidates(root):
+        n = _index_seg_from_metadata_csv(csv_path, uid_map, index)
+        csv_hits += n
+        if n and verbose:
+            log(
+                f"[finetune:nsclc] Indexed {n} SEG series from {csv_path}",
+                enabled=True,
+            )
+
+    folder_hits = _index_seg_from_folder_names(root, index)
+    if verbose:
+        n_subj = len(index)
+        n_seg = sum(len(v) for v in index.values())
+        log(
+            f"[finetune:nsclc] SEG index: {n_seg} series / {n_subj} subjects "
+            f"(csv_rows={csv_hits}, folder_hits={folder_hits}). "
+            "Subjects without SEG (common for many AMC-*) will be skipped. "
+            "AIM XML is semantic-only and is not used as a pixel mask.",
+            enabled=True,
+        )
+        if n_subj == 0:
+            log(
+                "[finetune:nsclc] WARNING: no SEG series found. Check that the "
+                "NBIA download includes Modality=SEG and/or that metadata.csv "
+                "sits next to the collection folder.",
+                enabled=True,
+            )
+    return index
+
+
+def _build_series_uid_path_map(root: Path) -> dict[str, Path]:
+    """One-pass map of SeriesInstanceUID-ish folder names → series directory."""
+    out: dict[str, Path] = {}
+    for patient in root.iterdir():
+        if not patient.is_dir() or not _PATIENT_RE.match(patient.name):
+            continue
+        for series in _iter_series_dirs(patient):
+            # Exact folder name may be the UID.
+            out.setdefault(series.name, series)
+            for tok in re.findall(r"1(?:\.\d+){3,}", series.name):
+                out.setdefault(tok, series)
+    return out
+
+
+def _annotation_csv_candidates(root: Path) -> list[Path]:
+    """NBIA drops metadata next to or above the collection folder."""
+    out: list[Path] = []
+    seen: set[str] = set()
+    search = [root, root.parent, root.parent.parent]
+    for base in search:
+        if not base.is_dir():
+            continue
+        for pat in (
+            "metadata.csv",
+            "Metadata.csv",
+            "*metadata*.csv",
+            "*seg*series*.csv",
+            "*SEG*.csv",
+        ):
+            for p in base.glob(pat):
+                if not p.is_file():
+                    continue
+                key = str(p.resolve())
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(p)
+    return out
+
+
+def _index_seg_from_metadata_csv(
+    csv_path: Path, uid_map: dict[str, Path], index: dict[str, list[dict]]
+) -> int:
+    import csv
+
+    try:
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            if not reader.fieldnames:
+                return 0
+            fields = {h.lower().strip(): h for h in reader.fieldnames if h}
+            subj_k = fields.get("subject id") or fields.get("subjectid")
+            mod_k = fields.get("modality")
+            uid_k = (
+                fields.get("series uid")
+                or fields.get("seriesuid")
+                or fields.get("series instance uid")
+            )
+            if not (subj_k and mod_k and uid_k):
+                return 0
+            n = 0
+            for row in reader:
+                mod = str(row.get(mod_k, "") or "").strip().upper()
+                if mod != "SEG":
+                    continue
+                sid = str(row.get(subj_k, "") or "").strip()
+                uid = str(row.get(uid_k, "") or "").strip()
+                if not sid or not uid:
+                    continue
+                series_dir = uid_map.get(uid)
+                if series_dir is None:
+                    # Partial UID match in folder names.
+                    for k, p in uid_map.items():
+                        if uid in k or k in uid:
+                            series_dir = p
+                            break
+                entry = {
+                    "series_uid": uid,
+                    "series_dir": series_dir,
+                    "source": f"csv:{csv_path.name}",
+                }
+                index.setdefault(sid.upper(), []).append(entry)
+                n += 1
+            return n
+    except Exception:
+        return 0
+
+
+def _index_seg_from_folder_names(
+    root: Path, index: dict[str, list[dict]]
+) -> int:
+    hits = 0
+    for patient in root.iterdir():
+        if not patient.is_dir() or not _PATIENT_RE.match(patient.name):
+            continue
+        pid = patient.name.upper()
+        for series in _iter_series_dirs(patient):
+            if not _folder_looks_like_seg(series):
+                continue
+            # Avoid duplicates if CSV already listed this folder.
+            existing = index.get(pid, [])
+            if any(e.get("series_dir") == series for e in existing):
+                continue
+            uid = series.name  # best-effort; may contain Series UID
+            index.setdefault(pid, []).append(
+                {
+                    "series_uid": uid,
+                    "series_dir": series,
+                    "source": "folder_name",
+                }
+            )
+            hits += 1
+    return hits
+
+
+def _folder_looks_like_seg(series_dir: Path) -> bool:
+    n = series_dir.name.lower()
+    if "segmentation" in n:
+        return True
+    # Match SEG as a token, avoid false positives like "SEGMENT" already covered.
+    return bool(re.search(r"(^|[^a-z0-9])seg([^a-z0-9]|$)", n))
+
+
+def _folder_looks_like_ct(series_dir: Path) -> bool:
+    n = series_dir.name.lower()
+    if "pet" in n or "pt" == n or re.search(r"(^|[^a-z0-9])pt([^a-z0-9]|$)", n):
+        return False
+    if _folder_looks_like_seg(series_dir):
+        return False
+    return "ct" in n or "chest" in n or "thorax" in n or "lung" in n
+
+
+def _find_series_dir_by_uid(search_root: Path, series_uid: str) -> Path | None:
+    if not search_root.is_dir() or not series_uid:
+        return None
+    # Prefer patient-local series dirs (avoid full-tree rglob).
+    if _PATIENT_RE.match(search_root.name):
+        for series in _iter_series_dirs(search_root):
+            if series.name == series_uid or series_uid in series.name:
+                return series
+        return None
+    # Limited depth walk from a collection root.
+    for patient in search_root.iterdir():
+        if not patient.is_dir() or not _PATIENT_RE.match(patient.name):
+            continue
+        hit = _find_series_dir_by_uid(patient, series_uid)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _select_ct_and_seg(
+    patient: Path, *, seg_entries: list[dict]
+) -> tuple[Path | None, Path | None]:
+    series_dirs = _iter_series_dirs(patient)
+    segs: list[tuple[Path, str]] = []  # (seg_file, referenced_ct_uid)
+
+    # 1) Prefer pre-indexed SEG series (metadata.csv / folder name).
+    for entry in seg_entries:
+        series_dir = entry.get("series_dir")
+        if series_dir is None:
+            uid = str(entry.get("series_uid") or "")
+            series_dir = _find_series_dir_by_uid(patient, uid)
+        if series_dir is None or not Path(series_dir).is_dir():
+            continue
+        seg_file = _first_dicom_file(Path(series_dir))
+        if seg_file is None:
+            continue
+        # Confirm modality when cheap; folder/csv already suggest SEG.
+        mod, _, path = _peek_series(Path(series_dir), max_files=1)
+        if mod and mod not in {"SEG", ""}:
+            continue
+        seg_file = path or seg_file
+        ref = _referenced_ct_series_uid(seg_file) or ""
+        segs.append((seg_file, ref))
+
+    # 2) Fallback: scan patient series with folder heuristics, then DICOM peek.
+    if not segs:
+        for series in series_dirs:
+            if _folder_looks_like_seg(series) or _count_dicom_fast(series) <= 3:
+                mod, _uid, first = _peek_series(series, max_files=1)
+                if mod == "SEG" and first is not None:
+                    segs.append((first, _referenced_ct_series_uid(first) or ""))
 
     if not segs:
         return None, None
 
-    # Prefer a SEG that references a CT we have on disk.
+    # Map series UID → dir (folder-name / peek only when needed).
+    by_uid: dict[str, Path] = {}
+    ct_dirs: list[Path] = []
+    for series in series_dirs:
+        if _folder_looks_like_seg(series):
+            continue
+        ct_dirs.append(series)
+        # UID from folder name when it looks like a DICOM UID.
+        if re.search(r"1\.\d+\.\d+", series.name):
+            m = re.findall(r"1(?:\.\d+)+", series.name)
+            if m:
+                by_uid[max(m, key=len)] = series
+
     for seg_path, ref_uid in segs:
         if ref_uid and ref_uid in by_uid:
             return by_uid[ref_uid], seg_path
-        # Folder name often contains the Series UID.
         if ref_uid:
-            for series in series_dirs:
-                if ref_uid in series.name:
-                    return series, seg_path
+            hit = _find_series_dir_by_uid(patient, ref_uid)
+            if hit is not None:
+                return hit, seg_path
 
-    # Fallback: first SEG + largest CT series under the patient.
+    # Largest CT-like series under the patient.
     seg_path = segs[0][0]
-    if not ct_dirs:
+    scored: list[tuple[int, Path]] = []
+    for d in ct_dirs:
+        n = _count_dicom_fast(d)
+        if n >= _MIN_CT_SLICES:
+            scored.append((n, d))
+    if not scored:
+        # Last resort: peek modalities.
+        for series in series_dirs:
+            mod, _, _ = _peek_series(series, max_files=1)
+            if mod == "CT":
+                scored.append((_count_dicom_fast(series), series))
+    if not scored:
         return None, seg_path
-    ct_dirs.sort(key=lambda d: _count_dicom(d), reverse=True)
-    return ct_dirs[0], seg_path
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return scored[0][1], seg_path
 
 
 def _iter_series_dirs(patient: Path) -> list[Path]:
@@ -338,10 +586,34 @@ def _iter_series_dirs(patient: Path) -> list[Path]:
 
 
 def _count_dicom(folder: Path) -> int:
+    return _count_dicom_fast(folder)
+
+
+def _count_dicom_fast(folder: Path) -> int:
+    """Count DICOM-like names without ``Path.is_file()`` (slow on NFS)."""
     try:
-        return sum(1 for p in folder.iterdir() if p.is_file() and _is_dicom_name(p))
+        n = 0
+        with os.scandir(folder) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    continue
+                if _is_dicom_name(Path(entry.name)):
+                    n += 1
+        return n
     except OSError:
         return 0
+
+
+def _first_dicom_file(folder: Path) -> Path | None:
+    try:
+        names = sorted(
+            entry.name
+            for entry in os.scandir(folder)
+            if entry.is_file(follow_symlinks=False) and _is_dicom_name(Path(entry.name))
+        )
+    except OSError:
+        return None
+    return folder / names[0] if names else None
 
 
 def _is_dicom_name(path: Path) -> bool:
@@ -356,29 +628,44 @@ def _is_dicom_name(path: Path) -> bool:
     )
 
 
-def _peek_series(series_dir: Path) -> tuple[str, str, Path | None]:
+def _peek_series(
+    series_dir: Path, *, max_files: int = 3
+) -> tuple[str, str, Path | None]:
     """Return (modality, series_uid, first_dicom_path)."""
     import pydicom
 
-    files = [p for p in series_dir.iterdir() if p.is_file() and _is_dicom_name(p)]
-    if not files:
+    first = _first_dicom_file(series_dir)
+    if first is None:
         return "", "", None
-    # Prefer a small series read for SEG (often 1 file).
-    files = sorted(files, key=lambda p: p.name)[:3]
-    for path in files:
+    # Read at most max_files headers (SEG is usually a single object).
+    try:
+        names = sorted(
+            entry.name
+            for entry in os.scandir(series_dir)
+            if entry.is_file(follow_symlinks=False) and _is_dicom_name(Path(entry.name))
+        )[: max(1, int(max_files))]
+    except OSError:
+        names = [first.name]
+    for name in names:
+        path = series_dir / name
         try:
             ds = pydicom.dcmread(
                 str(path),
                 stop_before_pixels=True,
                 force=True,
-                specific_tags=["Modality", "SeriesInstanceUID"],
+                specific_tags=["Modality", "SeriesInstanceUID", "SOPClassUID"],
             )
         except Exception:
             continue
         mod = str(getattr(ds, "Modality", "") or "").upper()
+        # Some exports leave Modality blank; Segmentation Storage SOP ⇒ SEG.
+        if not mod:
+            sop_class = str(getattr(ds, "SOPClassUID", "") or "")
+            if "1.2.840.10008.5.1.4.1.1.66.4" in sop_class:
+                mod = "SEG"
         uid = str(getattr(ds, "SeriesInstanceUID", "") or "")
         return mod, uid, path
-    return "", "", files[0] if files else None
+    return "", "", first
 
 
 def _referenced_ct_series_uid(seg_path: Path) -> str | None:

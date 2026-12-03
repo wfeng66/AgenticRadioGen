@@ -236,33 +236,63 @@ def test_nsclc_select_ct_and_seg_by_referenced_uid(tmp_path: Path) -> None:
     from agentic_radiogen.imaging.tumor_models.finetune import nsclc_radiogenomics as ns
 
     patient = tmp_path / "R01-042"
-    ct_uid = "1.2.840.10008.1.CTSERIES"
-    seg_uid = "1.2.840.10008.1.SEGSERIES"
+    ct_uid = "1.2.840.10008.1.2.1.99.CTSERIES"
     study = patient / "study1"
-    ct_dir = study / f"2.000000-CT-{ct_uid[-6:]}"
-    seg_dir = study / f"3.000000-SEG-{seg_uid[-6:]}"
+    ct_dir = study / ct_uid
+    seg_dir = study / "3.000000-SEG-12345"
     ct_dir.mkdir(parents=True)
     seg_dir.mkdir(parents=True)
-    # Minimal placeholder files so directory enumeration works; peek is mocked.
     (ct_dir / "1-001.dcm").write_bytes(b"x")
     (seg_dir / "1-1.dcm").write_bytes(b"y")
 
-    def _fake_peek(series_dir):  # type: ignore[no-untyped-def]
+    def _fake_peek(series_dir, max_files=3):  # type: ignore[no-untyped-def]
         if series_dir == ct_dir:
             return "CT", ct_uid, ct_dir / "1-001.dcm"
         if series_dir == seg_dir:
-            return "SEG", seg_uid, seg_dir / "1-1.dcm"
+            return "SEG", "1.2.3.SEG", seg_dir / "1-1.dcm"
         return "", "", None
 
     monkey = pytest.MonkeyPatch()
     monkey.setattr(ns, "_peek_series", _fake_peek)
     monkey.setattr(ns, "_referenced_ct_series_uid", lambda _p: ct_uid)
     try:
-        ct, seg = ns._select_ct_and_seg(patient)
+        entries = [{"series_uid": "1.2.3.SEG", "series_dir": seg_dir, "source": "test"}]
+        ct, seg = ns._select_ct_and_seg(patient, seg_entries=entries)
         assert ct == ct_dir
         assert seg == seg_dir / "1-1.dcm"
     finally:
         monkey.undo()
+
+
+def test_nsclc_seg_index_from_metadata_csv(tmp_path: Path) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.nsclc_radiogenomics import (
+        build_seg_index,
+    )
+
+    root = tmp_path / "NSCLC Radiogenomics"
+    patient = root / "R01-001"
+    seg_uid = "1.2.840.10008.1.2.1.99.SEGUID"
+    ct_uid = "1.2.840.10008.1.2.1.99.CTUID"
+    study = patient / "study"
+    (study / seg_uid).mkdir(parents=True)
+    (study / ct_uid).mkdir(parents=True)
+    ((study / seg_uid) / "1-1.dcm").write_bytes(b"s")
+    ((study / ct_uid) / "1-001.dcm").write_bytes(b"c")
+    # Patient without SEG
+    (root / "AMC-001" / "study" / "ct").mkdir(parents=True)
+
+    meta = tmp_path / "metadata.csv"
+    meta.write_text(
+        "Subject ID,Series UID,Modality\n"
+        f"R01-001,{seg_uid},SEG\n"
+        f"R01-001,{ct_uid},CT\n"
+        "AMC-001,1.2.3.4,CT\n",
+        encoding="utf-8",
+    )
+    index = build_seg_index(root, verbose=False)
+    assert "R01-001" in index
+    assert index["R01-001"][0]["series_dir"] == study / seg_uid
+    assert "AMC-001" not in index
 
 
 def test_nsclc_in_list_datasets() -> None:
