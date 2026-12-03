@@ -69,6 +69,10 @@ def test_switches_to_alternate_series(tmp_path, monkeypatch) -> None:
         "uid-bad",
         "uid-good",
     ]
+    catalog._record_cache["P1"].clinical["_tcia_series_candidate_meta"] = [
+        {"uid": "uid-bad", "desc": "thick CAP", "n": 48},
+        {"uid": "uid-good", "desc": "Chest #3", "n": 26},
+    ]
     catalog.gdc.mutation_flags = lambda ids, genes: {i: {} for i in ids}  # type: ignore[method-assign]
     catalog.gdc.expression_means = lambda ids, genes: {i: {} for i in ids}  # type: ignore[method-assign]
 
@@ -77,7 +81,49 @@ def test_switches_to_alternate_series(tmp_path, monkeypatch) -> None:
     )
     assert len(out) == 1
     assert out[0].series_uid == "uid-good"
-    assert tcia.downloads == ["uid-bad", "uid-good"]
+    assert set(tcia.downloads) == {"uid-bad", "uid-good"}
+
+
+def test_prefers_highest_air_fraction_over_thicker_series(
+    tmp_path, monkeypatch
+) -> None:
+    fracs = {"uid-thick": 0.208, "uid-best": 0.538, "uid-mid": 0.354}
+    tcia = _FakeTcia(fracs, tmp_path / "tcia")
+
+    def fake_qc(series_dir, *, organ_fraction=0.3):
+        uid = Path(series_dir).name
+        frac = fracs[uid]
+        return frac >= organ_fraction, frac
+
+    monkeypatch.setattr(
+        "agentic_radiogen.imaging.chest_qc.series_meets_organ_fraction",
+        fake_qc,
+    )
+
+    catalog = LiveCatalog(tcia=tcia, download_dicom=True, extract_radiomics=False)
+    catalog.last_intermediate = {
+        "disease_query": "lung cancer",
+        "organ_fraction": 0.25,
+    }
+    catalog._record_cache["P1"] = _rec("P1", "uid-thick", desc="Chest #2")
+    catalog._record_cache["P1"].clinical["_tcia_series_candidates"] = [
+        "uid-thick",
+        "uid-mid",
+        "uid-best",
+    ]
+    catalog._record_cache["P1"].clinical["_tcia_series_candidate_meta"] = [
+        {"uid": "uid-thick", "desc": "Chest #2", "n": 48},
+        {"uid": "uid-mid", "desc": "Chest #1", "n": 48},
+        {"uid": "uid-best", "desc": "Chest #3", "n": 26},
+    ]
+    catalog.gdc.mutation_flags = lambda ids, genes: {i: {} for i in ids}  # type: ignore[method-assign]
+    catalog.gdc.expression_means = lambda ids, genes: {i: {} for i in ids}  # type: ignore[method-assign]
+
+    out = catalog.fetch_records(
+        ["P1"], target_count=1, organ_fraction=0.25
+    )
+    assert len(out) == 1
+    assert out[0].series_uid == "uid-best"
 
 
 def test_replaces_patient_when_all_series_fail(tmp_path, monkeypatch) -> None:

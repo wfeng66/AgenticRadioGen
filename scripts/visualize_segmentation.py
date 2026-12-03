@@ -371,12 +371,15 @@ def _row_from_log(log_path: Path, patient_id: str | None) -> dict[str, str]:
         hits = [r for r in rows if r.get("patient_id") == patient_id]
         if not hits:
             raise SystemExit(f"patient_id={patient_id} not in {log_path}")
-        return hits[0]
-    # Prefer first successful row with a mask
+        rows = hits
+    # Prefer successful row with a mask (organ-fraction discards share patient_id).
     for r in rows:
         if (r.get("mask_path") or "").strip() and str(r.get("status", "")).startswith(
             "success"
         ):
+            return r
+    for r in rows:
+        if (r.get("mask_path") or "").strip():
             return r
     return rows[0]
 

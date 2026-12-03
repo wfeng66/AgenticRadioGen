@@ -208,13 +208,19 @@ class TciaClient:
             return dict(rows)
         return {}
 
-    def download_series(self, series_uid: str) -> Path:
-        """Download one series ZIP and extract it. Cached; never pulls a full collection."""
-        dest = self.cache_dir / series_uid
-        marker = dest / ".complete"
-        if marker.exists() and any(dest.rglob("*")):
-            return dest
-        dest.mkdir(parents=True, exist_ok=True)
+    def download_series(
+        self, series_uid: str, dest: str | Path | None = None
+    ) -> Path:
+        """Download one series ZIP and extract it. Cached; never pulls a full collection.
+
+        By default files land under ``cache_dir/<series_uid>``. Pass ``dest`` to
+        extract into a caller-chosen directory instead.
+        """
+        target = Path(dest) if dest is not None else self.cache_dir / series_uid
+        marker = target / ".complete"
+        if marker.exists() and any(target.rglob("*")):
+            return target
+        target.mkdir(parents=True, exist_ok=True)
         blob = self._download(
             f"{self.base_url}/getImage",
             {"SeriesInstanceUID": series_uid},
@@ -223,9 +229,9 @@ class TciaClient:
         if len(blob) < 100:
             raise RuntimeError(f"Empty DICOM download for series {series_uid}")
         with zipfile.ZipFile(BytesIO(blob)) as zf:
-            zf.extractall(dest)
+            zf.extractall(target)
         marker.write_text("ok", encoding="utf-8")
-        return dest
+        return target
 
 
 def is_scout_series(series: TciaSeries) -> bool:
@@ -322,9 +328,10 @@ def prefer_volumetric_series_ranked(
     2. Drop scouts/topograms and series with ImageCount < 8.
     3. Prefer chest/thorax/thoracic (or PE) FOV wording over generic lung-window
        labels, then prefer any chest/lung text over empty site_text, then
-       thicker volumes. Does **not** drop lower-ranked lung series — fetch
-       walks the ranked list one-by-one for ``--organ-fraction``.
-    4. If nothing remains, return ``[]``.
+       thicker volumes as a **metadata-only** pre-order.
+    4. Fetch still scores every remaining series for ``--organ-fraction`` and
+       selects by **highest air fraction** (ImageCount is only a tie-break).
+    5. If nothing remains, return ``[]``.
     """
     if not candidates:
         return []

@@ -367,6 +367,7 @@ def build_catalog(
     use_llm: bool | None = None,
     store_segm: bool = False,
     force_seg_model: str | None = None,
+    force_seg_ckpt: str | None = None,
 ) -> DemoCatalog | LiveCatalog:
     if name == "demo":
         return DemoCatalog()
@@ -378,6 +379,7 @@ def build_catalog(
             store_segm=store_segm,
             segm_dir=Path.cwd() / "segm_rslt",
             force_seg_model=force_seg_model,
+            force_seg_ckpt=force_seg_ckpt,
         )
     raise ValueError(f"Unknown catalog '{name}'. Use demo or live.")
 
@@ -425,6 +427,7 @@ def _run_matcher(
     llm_model: str | None = None,
     patient_ids: list[str] | None = None,
     force_seg_model: str | None = None,
+    force_seg_ckpt: str | None = None,
 ) -> tuple[dict[str, Any], ImageBundle | None, OmicsBundle | None]:
     catalog = build_catalog(
         catalog_name,
@@ -432,6 +435,7 @@ def _run_matcher(
         use_llm=use_llm,
         store_segm=store_segm,
         force_seg_model=force_seg_model,
+        force_seg_ckpt=force_seg_ckpt,
     )
     gate = AlwaysAllowGate() if catalog_name == "demo" else FlagGate(approve_download)
     orchestrator = _orchestrator(
@@ -452,6 +456,7 @@ def _run_matcher(
             "organ_fraction": float(organ_fraction),
             "patient_ids": list(patient_ids or []),
             "force_seg_model": force_seg_model,
+            "force_seg_ckpt": force_seg_ckpt,
         }
     )
     matcher = DataMatcherAgent(
@@ -520,6 +525,7 @@ def run_stage1(
     llm_model: str | None = None,
     patient_ids: list[str] | None = None,
     force_seg_model: str | None = None,
+    force_seg_ckpt: str | None = None,
     stats_model: str = "random_forest",
     min_test_pos_mut: int = 2,
 ) -> dict[str, Any]:
@@ -545,6 +551,7 @@ def run_stage1(
         llm_model=llm_model,
         patient_ids=patient_ids,
         force_seg_model=force_seg_model,
+        force_seg_ckpt=force_seg_ckpt,
     )
     return payload
 
@@ -570,6 +577,7 @@ def run_stage2(
     llm_model: str | None = None,
     patient_ids: list[str] | None = None,
     force_seg_model: str | None = None,
+    force_seg_ckpt: str | None = None,
     stats_model: str = "random_forest",
     min_test_pos_mut: int = 2,
 ) -> dict[str, Any]:
@@ -595,6 +603,7 @@ def run_stage2(
         llm_model=llm_model,
         patient_ids=patient_ids,
         force_seg_model=force_seg_model,
+        force_seg_ckpt=force_seg_ckpt,
     )
     payload["joined"] = False
     if images is None or omics is None:
@@ -645,6 +654,7 @@ def run_stage3(
     llm_model: str | None = None,
     patient_ids: list[str] | None = None,
     force_seg_model: str | None = None,
+    force_seg_ckpt: str | None = None,
     stats_model: str = "random_forest",
     min_test_pos_mut: int = 2,
 ) -> dict[str, Any]:
@@ -669,6 +679,7 @@ def run_stage3(
         llm_model=llm_model,
         patient_ids=patient_ids,
         force_seg_model=force_seg_model,
+        force_seg_ckpt=force_seg_ckpt,
     )
     payload["joined"] = True
     payload["looped"] = False
@@ -742,6 +753,7 @@ def run_stage4(
     llm_model: str | None = None,
     patient_ids: list[str] | None = None,
     force_seg_model: str | None = None,
+    force_seg_ckpt: str | None = None,
     stats_model: str = "random_forest",
     min_test_pos_mut: int = 2,
 ) -> dict[str, Any]:
@@ -753,6 +765,7 @@ def run_stage4(
         use_llm=use_llm,
         store_segm=store_segm,
         force_seg_model=force_seg_model,
+        force_seg_ckpt=force_seg_ckpt,
     )
     gate = AlwaysAllowGate() if catalog_name == "demo" else FlagGate(approve_download)
     state = DiscoveryLoop(
@@ -772,7 +785,10 @@ def run_stage4(
             llm_provider=llm_provider,
             llm_model=llm_model,
         ),
-        imaging=ImagingRadiomicsAgent(force_model_id=force_seg_model),
+        imaging=ImagingRadiomicsAgent(
+            force_model_id=force_seg_model,
+            force_seg_ckpt=force_seg_ckpt,
+        ),
         genomics=GenomicsAgent(),
         stats=StatisticalCriticalAgent(
             model=stats_model, min_test_pos_mut=min_test_pos_mut
@@ -791,6 +807,7 @@ def run_stage4(
         max_papers=max_papers,
         patient_ids=patient_ids,
         force_seg_model=force_seg_model,
+        force_seg_ckpt=force_seg_ckpt,
     ).run(question_text, disease=disease)
     patient_table = resolve_patient_table(
         state.radiomics,
@@ -913,6 +930,14 @@ def main() -> None:
         "(ignores per-series cache) for those patients.",
     )
     parser.add_argument(
+        "--seg-ckpt",
+        default=None,
+        help="Fine-tuned checkpoint from scripts/finetune_segmentation.py "
+        "(--out-ckpt). Skips catalog ranking and runs inference with those "
+        "weights. Optional --seg-model overrides the model id stored in the "
+        "checkpoint metadata. Recomputes radiomics (ignores cache).",
+    )
+    parser.add_argument(
         "--model",
         default="random_forest",
         choices=(
@@ -987,9 +1012,10 @@ def main() -> None:
         "--organ-fraction",
         type=float,
         default=0.3,
-        help="Min high-air slice fraction for chest CT (lung). If a series is below "
-        "this, try other series for the patient; if none qualify, replace the patient. "
-        "Default: 0.3.",
+        help="Min high-air slice fraction for chest CT (lung). All candidate series "
+        "are scored; the highest air-fraction series above this threshold is kept "
+        "(ImageCount is only a tie-break / too-thin fallback). If none qualify, "
+        "replace the patient. Default: 0.3.",
     )
     parser.add_argument("--max-iterations", type=int, default=3)
     parser.add_argument(
@@ -1038,6 +1064,12 @@ def main() -> None:
             p.strip() for p in str(args.patient_id).split(",") if p.strip()
         ]
     force_seg_model = (args.seg_model or "").strip() or None
+    force_seg_ckpt = (args.seg_ckpt or "").strip() or None
+    if force_seg_ckpt:
+        ckpt_path = Path(force_seg_ckpt).expanduser()
+        if not ckpt_path.is_file():
+            raise SystemExit(f"--seg-ckpt not found: {ckpt_path}")
+        force_seg_ckpt = str(ckpt_path.resolve())
     common = dict(
         disease=args.disease,
         catalog_name=args.catalog,
@@ -1055,6 +1087,7 @@ def main() -> None:
         llm_model=args.llm_model,
         patient_ids=patient_ids,
         force_seg_model=force_seg_model,
+        force_seg_ckpt=force_seg_ckpt,
         stats_model=str(args.model or "random_forest"),
         min_test_pos_mut=int(args.min_test_pos_mut),
     )

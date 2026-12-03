@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Download and explore TCIA imaging and GDC clinical data for one patient.
 
+Downloaded DICOM series are stored under ``--out-dir/<modality>/<series_uid>/``
+(not the shared TCIA cache). Each series folder also gets matching ``.png``
+slice images plus ``preview.png`` (unless ``--no-previews``).
+
 Writes under ``--out-dir/metadata``:
 
 - ``tcia_patient.csv`` — **one row per patient** with getPatientStudy
@@ -17,6 +21,7 @@ Examples
 python scripts/explore_tcia_patient.py --patient-id TCGA-17-Z021
 python scripts/explore_tcia_patient.py --patient-id TCGA-17-Z021 --disease "lung cancer"
 python scripts/explore_tcia_patient.py --patient-id TCGA-17-Z021 --all-modalities
+python scripts/explore_tcia_patient.py --patient-id TCGA-17-Z021 --all-series
 python scripts/explore_tcia_patient.py --patient-id TCGA-17-Z021 --metadata-only
 """
 
@@ -507,6 +512,33 @@ def _window(image: np.ndarray) -> np.ndarray:
     return np.clip((image - low) / (high - low), 0, 1).astype(np.float32)
 
 
+def _dicom_display_array(path: Path) -> np.ndarray:
+    import pydicom
+
+    ds = pydicom.dcmread(str(path))
+    image = _grayscale_slice(ds.pixel_array)
+    slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+    intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+    return image * slope + intercept
+
+
+def _export_instance_pngs(series_dir: Path) -> list[Path]:
+    """Write one windowed PNG beside each DICOM instance in ``series_dir``."""
+    import matplotlib.pyplot as plt
+
+    written: list[Path] = []
+    for dicom_path in _dicom_instances(series_dir):
+        png_path = dicom_path.with_suffix(".png")
+        plt.imsave(
+            png_path,
+            _window(_dicom_display_array(dicom_path)),
+            cmap="gray",
+            origin="lower",
+        )
+        written.append(png_path)
+    return written
+
+
 def _render_preview(
     series_dir: Path,
     output: Path,
@@ -514,7 +546,6 @@ def _render_preview(
     actual_count: int,
 ) -> np.ndarray:
     import matplotlib.pyplot as plt
-    import pydicom
 
     if actual_count > 1:
         from agentic_radiogen.imaging.dicom_io import load_dicom_series_with_spacing
@@ -529,11 +560,7 @@ def _render_preview(
     else:
         if actual_count != 1:
             raise ValueError("No image instances available for a preview")
-        ds = pydicom.dcmread(str(_dicom_instances(series_dir)[0]))
-        image = _grayscale_slice(ds.pixel_array)
-        slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
-        image = image * slope + intercept
+        image = _dicom_display_array(_dicom_instances(series_dir)[0])
         slices = [(image, "Single image (MPR unavailable)", 1.0)]
 
     fig, axes = plt.subplots(1, len(slices), figsize=(5 * len(slices), 5))
@@ -671,13 +698,18 @@ def _series_study_uid(series: TciaSeries) -> str:
     return str((series.source_metadata or {}).get("StudyInstanceUID") or "").strip()
 
 
+def _series_image_dir(images_root: Path, series: TciaSeries) -> Path:
+    """``images_root/<modality>/<series_uid>/`` for downloaded DICOM files."""
+    modality = _safe_name((series.modality or "UNK").strip().upper() or "UNK")
+    return images_root / modality / _safe_name(series.series_uid)
+
+
 def _selection_log_path(
-    cache_dir: Path, patient_id: str, expected_organs: tuple[str, ...], disease: str
+    log_dir: Path, patient_id: str, expected_organs: tuple[str, ...], disease: str
 ) -> Path:
     site_key = "_".join(expected_organs) or "_".join(_site_evidence_keywords(disease))
     return (
-        cache_dir
-        / "selection_logs"
+        log_dir
         / f"{_safe_name(patient_id)}_{_safe_name(site_key or 'unknown_site')}.json"
     )
 
@@ -696,11 +728,20 @@ def _read_selection_log(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _remove_cached_series(series_dir: Path, cache_dir: Path) -> bool:
-    cache_root = cache_dir.resolve()
+def _remove_downloaded_series(series_dir: Path, images_root: Path) -> bool:
+    """Remove ``images_root/<modality>/<series_uid>/`` only."""
+    root = images_root.resolve()
     target = series_dir.resolve()
-    if target.parent != cache_root or target == cache_root or series_dir.is_symlink():
-        raise ValueError(f"Refusing to remove a series outside the TCIA cache: {series_dir}")
+    if (
+        series_dir.is_symlink()
+        or target == root
+        or not target.is_relative_to(root)
+        or target.parent.parent != root
+    ):
+        raise ValueError(
+            f"Refusing to remove a series outside the patient image output dir: "
+            f"{series_dir}"
+        )
     if target.exists():
         shutil.rmtree(target)
         return True
@@ -714,7 +755,8 @@ def _select_series(
     evidence_by_uid: dict[str, dict[str, Any]],
     disease: str,
     expected_organs: tuple[str, ...],
-    cache_dir: Path,
+    images_root: Path,
+    selection_log_dir: Path,
     tcia: TciaClient,
     download: bool,
     verify_organ: bool,
@@ -735,7 +777,9 @@ def _select_series(
     fallback_candidates: list[dict[str, Any]] = []
     selection_method = "metadata_keywords" if metadata_matches else "no_site_match"
     fallback_info: dict[str, Any] = {}
-    log_path = _selection_log_path(cache_dir, patient_id, expected_organs, disease)
+    log_path = _selection_log_path(
+        selection_log_dir, patient_id, expected_organs, disease
+    )
 
     if (
         not ct_metadata_matches
@@ -778,7 +822,9 @@ def _select_series(
                     "organ_proportion": None,
                 }
                 try:
-                    series_dir = tcia.download_series(item.series_uid)
+                    series_dir = tcia.download_series(
+                        item.series_uid, dest=_series_image_dir(images_root, item)
+                    )
                     instance_count = len(_dicom_instances(series_dir))
                     details.update(
                         {
@@ -1115,11 +1161,17 @@ def explore_patient(
     previews: bool = True,
     disease: str | None = None,
     verify_organ: bool = True,
+    all_series: bool = False,
     cache_dir: Path | None = None,
     tcia_client: TciaClient | None = None,
     gdc_client: GdcClient | None = None,
 ) -> dict[str, Any]:
-    """Fetch metadata, optionally download series and clinical files, and preview."""
+    """Fetch metadata, optionally download series and clinical files, and preview.
+
+    By default only disease-site-matched series are downloaded. Pass
+    ``all_series=True`` to download every series that passes the modality
+    filter (``modalities`` or all modalities when ``modalities is None``).
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tcia = tcia_client or TciaClient(cache_dir=cache_dir)
@@ -1129,16 +1181,16 @@ def explore_patient(
     expected_organs = expected_organ_keywords(disease_query)
 
     if modalities is None:
-        all_series = tcia.list_series_for_patient(patient_id)
+        listed_series = tcia.list_series_for_patient(patient_id)
     else:
-        all_series = []
+        listed_series = []
         for modality in sorted(modalities):
-            all_series.extend(
+            listed_series.extend(
                 tcia.list_series_for_patient(patient_id, modality=modality)
             )
     selected = [
         item
-        for item in all_series
+        for item in listed_series
         if modalities is None or item.modality.upper() in modalities
     ]
     by_uid = {item.series_uid: item for item in selected}
@@ -1189,20 +1241,29 @@ def explore_patient(
         item.series_uid: _series_disease_evidence(item, keywords=disease_keywords)
         for item in series
     }
-    tcia_cache_dir = Path(
-        getattr(tcia, "cache_dir", out_dir / "tcia_cache")
-    )
-    selection = _select_series(
-        patient_id=patient_id,
-        series=series,
-        evidence_by_uid=evidence_by_uid,
-        disease=disease_query,
-        expected_organs=expected_organs,
-        cache_dir=tcia_cache_dir,
-        tcia=tcia,
-        download=download,
-        verify_organ=verify_organ,
-    )
+    selection_log_dir = out_dir / "metadata" / "selection_logs"
+    if all_series:
+        selection = {
+            "selected_series_uids": [item.series_uid for item in series],
+            "selection_method": "all_series",
+            "series_selection_log": "",
+            "fallback": {},
+            "fallback_candidates": [],
+            "fallback_cache_cleanup": False,
+        }
+    else:
+        selection = _select_series(
+            patient_id=patient_id,
+            series=series,
+            evidence_by_uid=evidence_by_uid,
+            disease=disease_query,
+            expected_organs=expected_organs,
+            images_root=out_dir,
+            selection_log_dir=selection_log_dir,
+            tcia=tcia,
+            download=download,
+            verify_organ=verify_organ,
+        )
     selected_series_uids = set(selection["selected_series_uids"])
     fallback_by_uid = {
         str(row.get("series_uid")): row
@@ -1220,6 +1281,7 @@ def explore_patient(
         "disease_keywords": disease_keywords,
         "expected_organs": list(expected_organs),
         "series_selection": selection,
+        "all_series": all_series,
         "selected_modalities": sorted(modalities) if modalities is not None else "all",
         "downloaded": download,
         "gdc_case_found": case is not None,
@@ -1250,7 +1312,11 @@ def explore_patient(
         record["selection_method"] = selection["selection_method"]
         if record["selected"]:
             fallback_row = fallback_by_uid.get(item.series_uid)
-            if fallback_row and fallback_row.get("selected"):
+            if all_series:
+                record["selection_reason"] = (
+                    "all_series mode; downloading every modality-filtered series"
+                )
+            elif fallback_row and fallback_row.get("selected"):
                 record["selection_reason"] = (
                     "highest disease-organ voxel proportion among CT candidates"
                 )
@@ -1318,7 +1384,10 @@ def explore_patient(
                 series_dir = (
                     cached_path
                     if cached_path is not None and cached_path.is_dir()
-                    else tcia.download_series(item.series_uid)
+                    else tcia.download_series(
+                        item.series_uid,
+                        dest=_series_image_dir(out_dir, item),
+                    )
                 )
                 instances = _dicom_instances(series_dir)
                 actual_count = len(instances)
@@ -1367,6 +1436,15 @@ def explore_patient(
                         "volume_voxels": fallback_row.get("volume_voxels"),
                         "organ_proportion": fallback_row.get("organ_proportion"),
                     }
+                elif all_series:
+                    verification = {
+                        "ran": False,
+                        "ok": None,
+                        "reason": (
+                            "all_series mode; organ gate skipped "
+                            "(not used for series selection)"
+                        ),
+                    }
                 elif evidence["metadata_indicates_match"]:
                     verification = {
                         "ran": False,
@@ -1385,15 +1463,6 @@ def explore_patient(
                             f"modality={item.modality}"
                         ),
                     }
-                elif item.modality.upper() != "CT":
-                    verification = {
-                        "ran": False,
-                        "ok": None,
-                        "reason": (
-                            "organ verification is CT-only; skipped for "
-                            f"modality={item.modality}"
-                        ),
-                    }
                 else:
                     verification = {
                         "ran": False,
@@ -1401,13 +1470,13 @@ def explore_patient(
                         "reason": selection["selection_method"],
                     }
                 if previews:
-                    preview_path = (
-                        out_dir / "previews" / f"{_safe_name(item.series_uid)}.png"
-                    )
+                    preview_path = series_dir / "preview.png"
                     thumbnail = _render_preview(
                         series_dir, preview_path, item, actual_count
                     )
+                    png_paths = _export_instance_pngs(series_dir)
                     record["preview_path"] = str(preview_path.resolve())
+                    record["png_paths"] = [str(path.resolve()) for path in png_paths]
                     previews_for_overview.append(
                         (
                             f"{item.modality} | "
@@ -1473,22 +1542,27 @@ def explore_patient(
 
     if selection.get("fallback_cache_cleanup"):
         selected_uid = selection["fallback"].get("selected_series_uid")
+        series_by_uid = {item.series_uid: item for item in series}
         for row in selection.get("fallback_candidates", []):
             if row.get("series_uid") == selected_uid:
                 continue
-            series_path = Path(
-                row.get("download_dir") or tcia_cache_dir / str(row["series_uid"])
+            item = series_by_uid.get(str(row.get("series_uid")))
+            default_path = (
+                _series_image_dir(out_dir, item)
+                if item is not None
+                else out_dir / "UNK" / str(row["series_uid"])
             )
+            series_path = Path(row.get("download_dir") or default_path)
             try:
-                row["removed_from_cache"] = _remove_cached_series(
-                    series_path, tcia_cache_dir
+                row["removed_from_cache"] = _remove_downloaded_series(
+                    series_path, out_dir
                 )
             except (OSError, ValueError) as exc:
                 row["removed_from_cache"] = False
                 row["cleanup_error"] = f"{type(exc).__name__}: {exc}"
                 summary["errors"].append(
                     f"Could not remove unselected series {row['series_uid']} "
-                    f"from TCIA cache: {exc}"
+                    f"from patient output dir: {exc}"
                 )
         selection["fallback"]["series"] = selection["fallback_candidates"]
         _json_write(
@@ -1567,7 +1641,10 @@ def main() -> None:
         "--cache-dir",
         type=Path,
         default=None,
-        help="TCIA DICOM cache (default: data_cache/tcia)",
+        help=(
+            "Unused for this script's DICOM storage (images go under "
+            "--out-dir/<modality>/). Kept for TciaClient compatibility."
+        ),
     )
     parser.add_argument(
         "--modality",
@@ -1581,7 +1658,16 @@ def main() -> None:
     parser.add_argument(
         "--all-modalities",
         action="store_true",
-        help="Include every modality returned by TCIA, not just CT.",
+        help="Include every modality returned by TCIA, not just CT+PT.",
+    )
+    parser.add_argument(
+        "--all-series",
+        action="store_true",
+        help=(
+            "Download every series for this patient that matches --modality "
+            "(default CT+PT) or --all-modalities, instead of only disease-site "
+            "selected series."
+        ),
     )
     parser.add_argument(
         "--metadata-only",
@@ -1591,7 +1677,10 @@ def main() -> None:
     parser.add_argument(
         "--no-previews",
         action="store_true",
-        help="Skip PNG image previews and the series overview.",
+        help=(
+            "Skip per-series PNG exports (slice PNGs + preview.png) and the "
+            "series overview collage."
+        ),
     )
     parser.add_argument(
         "--disease",
@@ -1635,6 +1724,7 @@ def main() -> None:
         previews=not args.no_previews,
         disease=str(args.disease or "lung cancer"),
         verify_organ=not args.no_verify_organ,
+        all_series=bool(args.all_series),
         cache_dir=args.cache_dir,
     )
     failures = len(result["errors"])

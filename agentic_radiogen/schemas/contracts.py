@@ -34,6 +34,7 @@ class DataRequest(BaseModel):
     # Optional CLI overrides: restrict cohort and/or force a segmentation backend.
     patient_ids: list[str] = Field(default_factory=list)
     force_seg_model: str | None = None
+    force_seg_ckpt: str | None = None
 
 
 class ImageSeriesRef(BaseModel):

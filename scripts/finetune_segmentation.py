@@ -21,12 +21,16 @@ Dataset layouts under ``--data-path``
 -------------------------------------
 - LIDC-IDRI: ``LIDC-IDRI-*/<study>/<series>/*.dcm`` (+ XML in-tree or
   sibling ``manifest-*/LIDC-IDRI``). NIfTI cache: ``<root>/_finetune_cache/``.
+- NSCLC-Radiogenomics (``--dataset nsclc``): ``R01-*/<study>/<series>/*.dcm``
+  with DICOM-SEG tumor masks. Point at the Version-4 root or the nested
+  ``NSCLC Radiogenomics`` folder. NIfTI cache: ``<root>/_finetune_cache/``.
 - ``imagesTr/`` + ``labelsTr/`` (nnU-Net raw)
 - ``images/`` + ``labels/`` (matched stems)
 - ``<case_id>/{image,label}.nii.gz`` (per-case folders)
 
-Optional: ``AGENTIC_RADIOGEN_LIDC_MAX_CASES=N`` limits how many patients are
-converted on first run (useful for smoke tests).
+Optional: ``AGENTIC_RADIOGEN_LIDC_MAX_CASES=N`` /
+``AGENTIC_RADIOGEN_NSCLC_MAX_CASES=N`` limits how many patients are converted
+on first run (useful for smoke tests).
 """
 
 from __future__ import annotations

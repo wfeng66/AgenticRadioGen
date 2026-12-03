@@ -131,6 +131,8 @@ class DataMatcherAgent:
                 intermediate["patient_ids_override"] = list(patient_ids)
             if request.force_seg_model:
                 intermediate["force_seg_model"] = request.force_seg_model
+            if request.force_seg_ckpt:
+                intermediate["force_seg_ckpt"] = request.force_seg_ckpt
         log(
             f"[match] Available paired (full TCIA ∩ GDC)={available}; "
             f"selecting {len(patient_ids)} after "

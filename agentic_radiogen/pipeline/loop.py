@@ -64,6 +64,7 @@ class DiscoveryLoop:
         max_papers: int | None = None,
         patient_ids: list[str] | None = None,
         force_seg_model: str | None = None,
+        force_seg_ckpt: str | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.matcher = matcher
@@ -78,6 +79,7 @@ class DiscoveryLoop:
         self.min_altered = min_altered
         self.patient_ids = list(patient_ids or [])
         self.force_seg_model = force_seg_model
+        self.force_seg_ckpt = force_seg_ckpt
         if max_papers is not None:
             self.literature.max_papers = max(1, int(max_papers))
 
@@ -97,6 +99,8 @@ class DiscoveryLoop:
             updates["patient_ids"] = list(self.patient_ids)
         if self.force_seg_model:
             updates["force_seg_model"] = self.force_seg_model
+        if self.force_seg_ckpt:
+            updates["force_seg_ckpt"] = self.force_seg_ckpt
         if updates:
             request = request.model_copy(update=updates)
         state = LoopState(question=question, request=request)

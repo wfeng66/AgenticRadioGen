@@ -75,6 +75,7 @@ class LiveCatalog:
     store_segm: bool = False
     segm_dir: Path = field(default_factory=lambda: Path.cwd() / "segm_rslt")
     force_seg_model: str | None = None
+    force_seg_ckpt: str | None = None
     query_count: int = 0
     fetch_count: int = 0
     last_source_counts: dict[str, int] = field(default_factory=dict)
@@ -779,8 +780,9 @@ class LiveCatalog:
         }
         log("[fetch] Genomics metadata ready", enabled=verbose)
         log(
-            f"[fetch] --organ-fraction={org_frac:g}: try alternate series, "
-            f"else replace patient; target={goal}",
+            f"[fetch] --organ-fraction={org_frac:g}: score candidates, keep "
+            f"highest air-frac series (ImageCount tie-break only), else "
+            f"replace patient; target={goal}",
             enabled=verbose,
         )
 
@@ -933,81 +935,151 @@ class LiveCatalog:
                                 f"{purge_note}",
                                 enabled=verbose,
                             )
-                    # Metadata already dropped abd/WB/scout. Walk ranked list
-                    # one-by-one (chest-FOV labels first) until organ-fraction
-                    # passes; do not hard-cap away a later passing series.
+                    # Metadata already dropped abd/WB/scout. For chest cohorts,
+                    # score every candidate's air fraction, then prefer the
+                    # highest air-frac series (not thickest ImageCount).
                     if not candidate_uids:
                         raise RuntimeError(
                             f"No series candidates left for {pid} after organ-gate "
                             f"blacklist filter (see {blacklist_path})"
                         )
-                    if check_air_frac:
-                        log(
-                            f"[fetch] {pid}: trying {len(candidate_uids)} "
-                            f"metadata-ranked series one-by-one "
-                            f"(organ_fraction>={org_frac:g})",
-                            enabled=verbose,
-                        )
-                        for i, uid in enumerate(candidate_uids, start=1):
-                            log(
-                                f"[fetch] {pid}:   ranked#{i} uid=…{uid[-12:]} "
-                                f"{_meta_line(uid)}",
-                                enabled=verbose,
-                            )
 
                     series_dir: Path | None = None
                     last_organ_reason = ""
                     from agentic_radiogen.imaging.chest_qc import (
+                        AirFractionSeriesScore,
+                        rank_series_by_air_fraction,
                         series_meets_organ_fraction,
                     )
 
-                    for attempt, uid in enumerate(candidate_uids, start=1):
-                        series_dir = self.tcia.download_series(uid)
-                        local_path = str(series_dir)
-                        chosen_series_uid = uid
-                        meta_txt = _meta_line(uid)
-                        if check_air_frac:
-                            air_ok, air_frac = series_meets_organ_fraction(
-                                series_dir, organ_fraction=org_frac
+                    try_uids = list(candidate_uids)
+                    if check_air_frac:
+                        log(
+                            f"[fetch] {pid}: scoring {len(candidate_uids)} "
+                            f"series for air fraction "
+                            f"(organ_fraction>={org_frac:g}; prefer highest "
+                            f"air-frac, ImageCount only as tie-break)",
+                            enabled=verbose,
+                        )
+                        scored: list[AirFractionSeriesScore] = []
+                        for i, uid in enumerate(candidate_uids, start=1):
+                            meta_txt = _meta_line(uid)
+                            log(
+                                f"[fetch] {pid}:   candidate#{i} uid=…{uid[-12:]} "
+                                f"{meta_txt}",
+                                enabled=verbose,
                             )
-                            if not air_ok:
+                            downloaded = self.tcia.download_series(uid)
+                            image_count = int(
+                                (meta_by_uid.get(uid) or {}).get("n") or 0
+                            )
+                            if image_count <= 0:
+                                image_count = sum(
+                                    1
+                                    for p in Path(downloaded).rglob("*.dcm")
+                                    if p.is_file()
+                                )
+                            try:
+                                air_ok, air_frac = series_meets_organ_fraction(
+                                    downloaded, organ_fraction=org_frac
+                                )
+                            except Exception as exc:
+                                air_ok, air_frac = False, 0.0
+                                last_organ_reason = (
+                                    f"organ_fraction scoring failed: "
+                                    f"{type(exc).__name__}: {exc}"
+                                )
+                                log(
+                                    f"[fetch] {pid}: --organ-fraction ERROR "
+                                    f"uid=…{uid[-12:]} {meta_txt} "
+                                    f"({last_organ_reason})",
+                                    enabled=verbose,
+                                )
+                            scored.append(
+                                AirFractionSeriesScore(
+                                    series_uid=uid,
+                                    air_frac=float(air_frac),
+                                    image_count=int(image_count),
+                                    series_dir=downloaded,
+                                )
+                            )
+                            if air_ok:
+                                log(
+                                    f"[fetch] {pid}: --organ-fraction PASS "
+                                    f"({air_frac:.3f} >= {org_frac:g}) "
+                                    f"uid=…{uid[-12:]} n={image_count} {meta_txt}",
+                                    enabled=verbose,
+                                )
+                            else:
                                 last_organ_reason = (
                                     f"organ_fraction={air_frac:.3f} < {org_frac:g}"
                                 )
-                                more = (
-                                    "trying next ranked series"
-                                    if attempt < len(candidate_uids)
-                                    else "no more ranked series; will replace patient"
-                                )
                                 log(
-                                    f"[fetch] {pid}: --organ-fraction FAIL attempt "
-                                    f"{attempt}/{len(candidate_uids)} "
-                                    f"uid=…{uid[-12:]} {meta_txt} "
-                                    f"({last_organ_reason}); {more}",
+                                    f"[fetch] {pid}: --organ-fraction FAIL "
+                                    f"uid=…{uid[-12:]} n={image_count} {meta_txt} "
+                                    f"({last_organ_reason})",
                                     enabled=verbose,
                                 )
                                 self.last_segmentation_log.append(
                                     {
                                         "patient_id": pid,
-                                        "image_path": str(Path(series_dir).resolve()),
+                                        "image_path": str(
+                                            Path(downloaded).resolve()
+                                        ),
                                         "diagnosis": diagnosis,
                                         "segmentation_model": "",
                                         "models_attempted": "",
                                         "mask_path": "",
                                         "n_mask_voxels": "0",
                                         "status": (
-                                            f"discarded: {last_organ_reason}; {meta_txt}"
+                                            f"discarded: {last_organ_reason}; "
+                                            f"{meta_txt}"
                                         ),
                                     }
                                 )
-                                series_dir = None
-                                continue
+                        ordered = rank_series_by_air_fraction(
+                            scored, organ_fraction=org_frac
+                        )
+                        if not ordered:
+                            content_dropped += 1
+                            self.last_imaging_notes.append(
+                                f"{pid}: no series met --organ-fraction="
+                                f"{org_frac:g} (last={last_organ_reason or 'n/a'}); "
+                                "replacing patient"
+                            )
                             log(
-                                f"[fetch] {pid}: --organ-fraction PASS "
-                                f"({air_frac:.3f} >= {org_frac:g}) "
-                                f"uid=…{uid[-12:]} {meta_txt}",
+                                f"[fetch] Discard {pid}: all {len(candidate_uids)} "
+                                f"series failed air-fraction "
+                                f"(organ_fraction={org_frac:g}); "
+                                "refilling from remaining pool",
                                 enabled=verbose,
                             )
+                            continue
+                        best = ordered[0]
+                        log(
+                            f"[fetch] {pid}: air-frac selection → "
+                            f"uid=…{best.series_uid[-12:]} "
+                            f"air_frac={best.air_frac:.3f} "
+                            f"n={best.image_count} "
+                            f"({len(ordered)} passer(s); "
+                            f"ImageCount used only for similar air-frac / "
+                            f"too-thin top series)",
+                            enabled=verbose,
+                        )
+                        try_uids = [c.series_uid for c in ordered]
+                        scored_by_uid = {c.series_uid: c for c in scored}
+                    else:
+                        scored_by_uid = {}
+
+                    for attempt, uid in enumerate(try_uids, start=1):
+                        scored_row = scored_by_uid.get(uid)
+                        if scored_row is not None and scored_row.series_dir:
+                            series_dir = Path(scored_row.series_dir)
+                        else:
+                            series_dir = self.tcia.download_series(uid)
+                        local_path = str(series_dir)
+                        chosen_series_uid = uid
+                        meta_txt = _meta_line(uid)
                         if organs and self.extract_radiomics:
                             gate = verify_expected_organ(
                                 series_dir, organ_keywords=organs
@@ -1033,7 +1105,7 @@ class LiveCatalog:
                                 )
                                 log(
                                     f"[fetch] {pid}: organ gate FAIL attempt "
-                                    f"{attempt}/{len(candidate_uids)} "
+                                    f"{attempt}/{len(try_uids)} "
                                     f"uid=…{uid[-12:]} ({gate.reason}); "
                                     f"blacklisted → {blacklist_path.name}"
                                     f"{removed_note}",
@@ -1055,8 +1127,8 @@ class LiveCatalog:
                             "replacing patient"
                         )
                         log(
-                            f"[fetch] Discard {pid}: all {len(candidate_uids)} "
-                            f"metadata-ranked series failed "
+                            f"[fetch] Discard {pid}: all {len(try_uids)} "
+                            f"air-frac-ranked series failed organ gate "
                             f"(organ_fraction={org_frac:g}); "
                             "refilling from remaining pool",
                             enabled=verbose,
@@ -1068,6 +1140,11 @@ class LiveCatalog:
                         force_model = (
                             self.force_seg_model
                             or str(self.last_intermediate.get("force_seg_model") or "")
+                            or None
+                        )
+                        force_ckpt = (
+                            self.force_seg_ckpt
+                            or str(self.last_intermediate.get("force_seg_ckpt") or "")
                             or None
                         )
                         extracted = extract_series_features(
@@ -1082,6 +1159,7 @@ class LiveCatalog:
                             segm_dir=self.segm_dir,
                             patient_id=pid,
                             force_model_id=force_model,
+                            force_seg_ckpt=force_ckpt,
                         )
                         radiomic_features = {
                             k: float(v)

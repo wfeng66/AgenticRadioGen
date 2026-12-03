@@ -219,6 +219,60 @@ def test_pristine_catalog_copy_and_out_ckpt_guard(tmp_path: Path) -> None:
     assert _is_agentic_finetune_checkpoint(raw) is False
 
 
+def test_looks_like_nsclc_root(tmp_path: Path) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.nsclc_radiogenomics import (
+        looks_like_nsclc_root,
+    )
+
+    root = tmp_path / "NSCLC Radiogenomics"
+    (root / "R01-001").mkdir(parents=True)
+    (root / "R01-002").mkdir()
+    assert looks_like_nsclc_root(root) is True
+    assert looks_like_nsclc_root(tmp_path) is True  # nested detection
+    assert looks_like_nsclc_root(tmp_path / "missing") is False
+
+
+def test_nsclc_select_ct_and_seg_by_referenced_uid(tmp_path: Path) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune import nsclc_radiogenomics as ns
+
+    patient = tmp_path / "R01-042"
+    ct_uid = "1.2.840.10008.1.CTSERIES"
+    seg_uid = "1.2.840.10008.1.SEGSERIES"
+    study = patient / "study1"
+    ct_dir = study / f"2.000000-CT-{ct_uid[-6:]}"
+    seg_dir = study / f"3.000000-SEG-{seg_uid[-6:]}"
+    ct_dir.mkdir(parents=True)
+    seg_dir.mkdir(parents=True)
+    # Minimal placeholder files so directory enumeration works; peek is mocked.
+    (ct_dir / "1-001.dcm").write_bytes(b"x")
+    (seg_dir / "1-1.dcm").write_bytes(b"y")
+
+    def _fake_peek(series_dir):  # type: ignore[no-untyped-def]
+        if series_dir == ct_dir:
+            return "CT", ct_uid, ct_dir / "1-001.dcm"
+        if series_dir == seg_dir:
+            return "SEG", seg_uid, seg_dir / "1-1.dcm"
+        return "", "", None
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(ns, "_peek_series", _fake_peek)
+    monkey.setattr(ns, "_referenced_ct_series_uid", lambda _p: ct_uid)
+    try:
+        ct, seg = ns._select_ct_and_seg(patient)
+        assert ct == ct_dir
+        assert seg == seg_dir / "1-1.dcm"
+    finally:
+        monkey.undo()
+
+
+def test_nsclc_in_list_datasets() -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.datasets import list_datasets
+
+    ds = list_datasets()
+    assert "nsclc" in ds
+    assert "nsclc-radiogenomics" in ds
+
+
 def test_lidc_requires_pydicom_upfront(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agentic_radiogen.imaging.tumor_models.finetune import lidc_idri
 

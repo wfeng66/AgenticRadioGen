@@ -24,6 +24,9 @@ Supported layouts (any may be used under ``--data-path``):
 
 ``--dataset ntcia`` / ``lidc`` auto-detects the LIDC-IDRI tree and caches NIfTI
 pairs under ``<root>/_finetune_cache/``.
+
+``--dataset nsclc`` auto-detects NSCLC-Radiogenomics (TCIA) CT + DICOM-SEG and
+caches NIfTI under ``<root>/_finetune_cache/``.
 """
 
 from __future__ import annotations
@@ -37,6 +40,10 @@ from agentic_radiogen.imaging.tumor_models.finetune.lidc_idri import (
     discover_lidc_cases,
     looks_like_lidc_root,
     resolve_data_path,
+)
+from agentic_radiogen.imaging.tumor_models.finetune.nsclc_radiogenomics import (
+    discover_nsclc_cases,
+    looks_like_nsclc_root,
 )
 from agentic_radiogen.util.progress import log
 
@@ -65,11 +72,18 @@ _NIFTI_RE = re.compile(r"\.(nii(\.gz)?)$", re.IGNORECASE)
 def list_datasets() -> dict[str, str]:
     return {
         "ntcia": (
-            "NSCLC / lung TCIA collections. Also auto-detects LIDC-IDRI DICOM+XML "
-            "under --data-path (caches NIfTI to <root>/_finetune_cache)."
+            "Lung TCIA helper alias. Auto-detects LIDC-IDRI DICOM+XML and/or "
+            "NSCLC-Radiogenomics CT+SEG under --data-path "
+            "(caches NIfTI to <root>/_finetune_cache)."
         ),
         "lidc": "LIDC-IDRI TCIA DICOM (+ XML annotations); same as ntcia LIDC path.",
         "lidc-idri": "Alias for lidc.",
+        "nsclc": (
+            "NSCLC-Radiogenomics (TCIA): patient/study/series DICOM with "
+            "DICOM-SEG tumor masks (~144/211 labeled). Caches NIfTI to "
+            "<root>/_finetune_cache/."
+        ),
+        "nsclc-radiogenomics": "Alias for nsclc.",
         "generic": "Generic image/label NIfTI pairs.",
         "nnunet": "nnU-Net raw layout (imagesTr/ + labelsTr/).",
     }
@@ -93,15 +107,15 @@ def discover_cases(
     cases: list[CasePair] = []
     seen: set[str] = set()
 
+    shared_cache = cache_dir or (root / "_finetune_cache")
+    max_cases = _max_cases_env()
+
     # Prefer LIDC DICOM+XML when the tree matches (or dataset explicitly asks).
     want_lidc = name in {"ntcia", "lidc", "lidc-idri", "lidcidri"} or any(
         looks_like_lidc_root(base) for base in search_roots
     )
     if want_lidc:
-        max_cases = _max_cases_env()
-        # Prefer a single real DICOM root; keep one shared cache under ``root``.
         lidc_bases = [b for b in search_roots if looks_like_lidc_root(b)]
-        shared_cache = cache_dir or (root / "_finetune_cache")
         for base in lidc_bases:
             for case in discover_lidc_cases(
                 base,
@@ -113,12 +127,48 @@ def discover_cases(
                     continue
                 seen.add(case.case_id)
                 cases.append(case)
-        # If DICOM pairing failed but a prior conversion cache exists, use it.
         if not cases:
-            cached = _from_lidc_nifti_cache(shared_cache)
+            cached = _from_nifti_cache(shared_cache, patient_re=_PATIENT_RE_LIDC)
             if cached and verbose:
                 log(
                     f"[finetune] DICOM/XML pairing yielded 0 cases; "
+                    f"reusing {len(cached)} NIfTI pair(s) from {shared_cache}",
+                    enabled=True,
+                )
+            for case in cached:
+                if case.case_id in seen:
+                    continue
+                seen.add(case.case_id)
+                cases.append(case)
+
+    # NSCLC-Radiogenomics: CT + DICOM-SEG (different layout from LIDC XML).
+    want_nsclc = name in {
+        "nsclc",
+        "nsclc-radiogenomics",
+        "nsclc-radiogenomic",
+        "nsclcradiogenomics",
+        "ntcia",
+    } or any(looks_like_nsclc_root(base) for base in search_roots)
+    if want_nsclc and not cases:
+        nsclc_bases = [b for b in search_roots if looks_like_nsclc_root(b)]
+        if not nsclc_bases and looks_like_nsclc_root(root):
+            nsclc_bases = [root]
+        for base in nsclc_bases:
+            for case in discover_nsclc_cases(
+                base,
+                cache_dir=shared_cache,
+                max_cases=max_cases,
+                verbose=verbose,
+            ):
+                if case.case_id in seen:
+                    continue
+                seen.add(case.case_id)
+                cases.append(case)
+        if not cases:
+            cached = _from_nifti_cache(shared_cache, patient_re=_PATIENT_RE_NSCLC)
+            if cached and verbose:
+                log(
+                    f"[finetune] NSCLC CT/SEG pairing yielded 0 cases; "
                     f"reusing {len(cached)} NIfTI pair(s) from {shared_cache}",
                     enabled=True,
                 )
@@ -144,7 +194,7 @@ def discover_cases(
         raise FileNotFoundError(
             f"No image/label pairs found under {root} for dataset='{name}'. "
             "Supported: imagesTr/labelsTr, images/labels, <case>/{image,label}.nii.gz, "
-            "or LIDC-IDRI DICOM with XML (in-tree or sibling manifest-*/LIDC-IDRI)."
+            "LIDC-IDRI DICOM+XML, or NSCLC-Radiogenomics DICOM CT+SEG."
         )
     log(
         f"[finetune] Discovered {len(cases)} labeled cases "
@@ -177,8 +227,24 @@ def _search_roots(dataset: str, root: Path) -> list[Path]:
             continue
         if low in {"lidc_idri", "lidc-idri", "lidcidri"} or looks_like_lidc_root(child):
             roots.append(child)
-        if dataset in {"ntcia", "nsclc", "nsclc-radiogenomics", "nsclc-radiomics"}:
-            if low.startswith("nsclc") or "radiogenomic" in low or "radiomics" in low:
+        if dataset in {
+            "ntcia",
+            "nsclc",
+            "nsclc-radiogenomics",
+            "nsclc-radiogenomic",
+            "nsclc-radiomics",
+        }:
+            if (
+                low.startswith("nsclc")
+                or "radiogenomic" in low
+                or "radiomics" in low
+                or looks_like_nsclc_root(child)
+            ):
+                roots.append(child)
+        # NBIA collection folder may contain spaces: "NSCLC Radiogenomics".
+        if " " in child.name:
+            spaced = child.name.lower().replace(" ", "_").replace("-", "_")
+            if "nsclc" in spaced and "radiogenomic" in spaced:
                 roots.append(child)
     out: list[Path] = []
     seen: set[str] = set()
@@ -270,8 +336,10 @@ def _from_case_folders(root: Path) -> list[CasePair]:
             "_finetune_cache",
         }:
             continue
-        if _PATIENT_RE_SKIP.match(case_dir.name):
-            # LIDC patients without conversion should not be treated as nifti folders.
+        if _PATIENT_RE_LIDC.match(case_dir.name) or _PATIENT_RE_NSCLC.match(
+            case_dir.name
+        ):
+            # Raw DICOM patients without conversion are not NIfTI case folders.
             continue
         img = _first_existing(case_dir, _IMAGE_NAMES)
         lab = _first_existing(case_dir, _LABEL_NAMES)
@@ -294,25 +362,28 @@ def _from_case_folders(root: Path) -> list[CasePair]:
 
 
 _PATIENT_RE_SKIP = re.compile(r"^LIDC-IDRI-\d+$", re.IGNORECASE)
+_PATIENT_RE_LIDC = _PATIENT_RE_SKIP
+_PATIENT_RE_NSCLC = re.compile(r"^(R01|AMC)-[0-9A-Za-z]+$", re.IGNORECASE)
 
 
 def _from_lidc_nifti_cache(cache: Path) -> list[CasePair]:
-    """Load previously converted ``_finetune_cache/LIDC-IDRI-*/{image,label}.nii.gz``.
+    """Backward-compatible alias for LIDC cache loading."""
+    return _from_nifti_cache(cache, patient_re=_PATIENT_RE_LIDC)
 
-    Skips nested ``_finetune_cache`` children and empty/tiny label stubs.
-    """
+
+def _from_nifti_cache(cache: Path, *, patient_re: re.Pattern[str]) -> list[CasePair]:
+    """Load ``_finetune_cache/<patient>/{image,label}.nii.gz`` matching ``patient_re``."""
     cache = Path(cache)
     if not cache.is_dir():
         return []
     pairs: list[CasePair] = []
     for case_dir in sorted(cache.iterdir()):
-        if not case_dir.is_dir() or not _PATIENT_RE_SKIP.match(case_dir.name):
+        if not case_dir.is_dir() or not patient_re.match(case_dir.name):
             continue
         img = case_dir / "image.nii.gz"
         lab = case_dir / "label.nii.gz"
         if not (img.is_file() and lab.is_file()):
             continue
-        # Reject clearly empty / stub labels (header-only or tiny).
         try:
             if lab.stat().st_size < 200 or img.stat().st_size < 200:
                 continue

@@ -10,6 +10,7 @@ import pytest
 from agentic_radiogen.data.gdc_client import GdcClient
 from agentic_radiogen.data.tcia_client import TciaSeries
 from scripts.explore_tcia_patient import (
+    _export_instance_pngs,
     _render_preview,
     _selected_modalities,
     explore_patient,
@@ -112,9 +113,11 @@ class _FakeTciaClient:
     def series_size(self, series_uid: str) -> dict[str, Any]:
         return {"TotalSizeInBytes": 1000 if series_uid == "uid-ct" else 500, "ObjectCount": 2}
 
-    def download_series(self, series_uid: str) -> Path:
+    def download_series(
+        self, series_uid: str, dest: Path | None = None
+    ) -> Path:
         self.downloaded.append(series_uid)
-        destination = self.cache_dir / series_uid
+        destination = Path(dest) if dest is not None else self.cache_dir / series_uid
         destination.mkdir(parents=True, exist_ok=True)
         return destination
 
@@ -155,6 +158,8 @@ def test_explore_patient_downloads_selected_series_and_clinical_files(
     assert gdc.downloaded == ["file-1"]
     assert len(result["series"]) == 1
     assert result["series"][0]["status"] == "downloaded"
+    assert (out_dir / "CT" / "uid-ct").is_dir()
+    assert (tcia.cache_dir / "uid-ct").exists() is False
     assert (out_dir / "gdc_clinical_files" / "file-1_clinical.xml").read_bytes() == (
         b"<clinical/>"
     )
@@ -247,6 +252,98 @@ def test_explore_patient_prefers_site_metadata_and_skips_whole_body(
     assert whole_body["disease_evidence"]["metadata_indicates_match"] is False
 
 
+def test_all_series_downloads_every_modality_filtered_series(
+    tmp_path: Path,
+) -> None:
+    class _SiteMetadataTcia(_FakeTciaClient):
+        def list_series_for_patient(
+            self, patient_id: str, modality: str | None = None
+        ) -> list[TciaSeries]:
+            series = [
+                TciaSeries(
+                    patient_id,
+                    "uid-whole-body",
+                    "CT",
+                    "TCGA-LUAD",
+                    image_count=40,
+                    series_description="Whole Body CT",
+                    body_part_examined="WHOLEBODY",
+                    source_metadata={
+                        "SeriesInstanceUID": "uid-whole-body",
+                        "StudyInstanceUID": "study-whole-body",
+                        "Modality": "CT",
+                        "Collection": "TCGA-LUAD",
+                        "SeriesNumber": 1,
+                    },
+                ),
+                TciaSeries(
+                    patient_id,
+                    "uid-chest",
+                    "CT",
+                    "TCGA-LUAD",
+                    image_count=20,
+                    series_description="Axial CT",
+                    body_part_examined="CHEST",
+                    source_metadata={
+                        "SeriesInstanceUID": "uid-chest",
+                        "StudyInstanceUID": "study-chest",
+                        "Modality": "CT",
+                        "Collection": "TCGA-LUAD",
+                        "SeriesNumber": 2,
+                    },
+                ),
+                TciaSeries(
+                    patient_id,
+                    "uid-pt",
+                    "PT",
+                    "TCGA-LUAD",
+                    image_count=3,
+                    series_description="PET",
+                    source_metadata={
+                        "SeriesInstanceUID": "uid-pt",
+                        "StudyInstanceUID": "study-pt",
+                        "Modality": "PT",
+                        "Collection": "TCGA-LUAD",
+                        "SeriesNumber": 3,
+                    },
+                ),
+            ]
+            if modality is None:
+                return series
+            return [item for item in series if item.modality == modality]
+
+    tcia = _SiteMetadataTcia(tmp_path / "cache")
+    result = explore_patient(
+        patient_id="TCGA-17-Z021",
+        out_dir=tmp_path / "output",
+        modalities={"CT", "PT"},
+        previews=False,
+        disease="lung cancer",
+        all_series=True,
+        tcia_client=tcia,  # type: ignore[arg-type]
+        gdc_client=_FakeGdcClient(),  # type: ignore[arg-type]
+    )
+
+    out_dir = tmp_path / "output"
+    assert set(tcia.downloaded) == {"uid-whole-body", "uid-chest", "uid-pt"}
+    assert result["all_series"] is True
+    assert result["series_selection"]["selection_method"] == "all_series"
+    assert set(result["series_selection"]["selected_series_uids"]) == {
+        "uid-whole-body",
+        "uid-chest",
+        "uid-pt",
+    }
+    assert all(row["selected"] for row in result["series"])
+    assert all(
+        "all_series mode" in str(row.get("selection_reason", ""))
+        for row in result["series"]
+    )
+    assert (out_dir / "CT" / "uid-whole-body").is_dir()
+    assert (out_dir / "CT" / "uid-chest").is_dir()
+    assert (out_dir / "PT" / "uid-pt").is_dir()
+    assert (tcia.cache_dir / "uid-chest").exists() is False
+
+
 def test_metadata_only_does_not_download_images_or_clinical_files(
     tmp_path: Path,
 ) -> None:
@@ -293,6 +390,10 @@ def test_explore_patient_can_download_pet_and_ct_series(tmp_path: Path) -> None:
 
     assert tcia.downloaded == ["uid-ct", "uid-pt"]
     assert {row["modality"] for row in result["series"]} == {"CT", "PT"}
+    assert (tmp_path / "output" / "CT" / "uid-ct").is_dir()
+    assert (tmp_path / "output" / "PT" / "uid-pt").is_dir()
+    assert (tcia.cache_dir / "uid-ct").exists() is False
+    assert (tcia.cache_dir / "uid-pt").exists() is False
 
 
 def test_series_log_ranks_and_reuses_organ_proportions_when_metadata_empty(
@@ -391,8 +492,10 @@ def test_series_log_ranks_and_reuses_organ_proportions_when_metadata_empty(
     assert result["series_selection"]["selected_series_uids"] == [
         "uid-ct-largest-lung"
     ]
+    assert (out_dir / "CT" / "uid-ct").exists() is False
+    assert (out_dir / "CT" / "uid-ct-largest-lung").is_dir()
     assert (tcia.cache_dir / "uid-ct").exists() is False
-    assert (tcia.cache_dir / "uid-ct-largest-lung").exists()
+    assert (tcia.cache_dir / "uid-ct-largest-lung").exists() is False
     series_log = (out_dir / "series.log").read_text(encoding="utf-8")
     assert "metadata_indicates_disease_match: False" in series_log
     assert "organ_gate PASS" in series_log
@@ -410,7 +513,7 @@ def test_series_log_ranks_and_reuses_organ_proportions_when_metadata_empty(
 
     reused = explore_patient(
         patient_id="TCGA-17-Z021",
-        out_dir=tmp_path / "output-reused",
+        out_dir=out_dir,
         modalities={"CT"},
         previews=False,
         disease="lung cancer",
@@ -467,17 +570,11 @@ def test_gdc_patient_case_and_clinical_file_methods() -> None:
     assert downloaded[0].endswith("/data/file-uuid")
 
 
-@pytest.mark.parametrize("instance_count", [1, 2])
-def test_render_preview_handles_single_image_and_mpr(
-    tmp_path: Path, instance_count: int
-) -> None:
-    pydicom = pytest.importorskip("pydicom")
-    pytest.importorskip("matplotlib")
+def _write_tiny_dicom_series(series_dir: Path, instance_count: int) -> None:
     from pydicom.dataset import FileDataset, FileMetaDataset
     from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
-    series_dir = tmp_path / "dicom"
-    series_dir.mkdir()
+    series_dir.mkdir(parents=True, exist_ok=True)
     for number in range(1, instance_count + 1):
         sop_uid = generate_uid()
         file_meta = FileMetaDataset()
@@ -508,10 +605,60 @@ def test_render_preview_handles_single_image_and_mpr(
         ).tobytes()
         dataset.save_as(str(series_dir / f"{number}.dcm"))
 
+
+@pytest.mark.parametrize("instance_count", [1, 2])
+def test_render_preview_handles_single_image_and_mpr(
+    tmp_path: Path, instance_count: int
+) -> None:
+    pydicom = pytest.importorskip("pydicom")
+    pytest.importorskip("matplotlib")
+
+    series_dir = tmp_path / "dicom"
+    _write_tiny_dicom_series(series_dir, instance_count)
+
     series = TciaSeries("TCGA-17-Z021", "uid", "CT", "TCGA-LUAD")
-    output = tmp_path / "preview.png"
+    output = series_dir / "preview.png"
     thumbnail = _render_preview(series_dir, output, series, instance_count)
+    png_paths = _export_instance_pngs(series_dir)
 
     assert output.is_file()
     assert thumbnail.shape == (8, 8)
+    assert [path.name for path in png_paths] == [
+        f"{number}.png" for number in range(1, instance_count + 1)
+    ]
+    assert all(path.is_file() for path in png_paths)
     assert pydicom.dcmread(str(series_dir / "1.dcm")).Rows == 8
+
+
+def test_explore_patient_writes_pngs_beside_dicoms(tmp_path: Path) -> None:
+    pytest.importorskip("pydicom")
+    pytest.importorskip("matplotlib")
+
+    class _PreviewTcia(_FakeTciaClient):
+        def download_series(
+            self, series_uid: str, dest: Path | None = None
+        ) -> Path:
+            destination = super().download_series(series_uid, dest=dest)
+            _write_tiny_dicom_series(destination, 2)
+            return destination
+
+    tcia = _PreviewTcia(tmp_path / "cache")
+    out_dir = tmp_path / "output"
+    result = explore_patient(
+        patient_id="TCGA-17-Z021",
+        out_dir=out_dir,
+        modalities={"CT"},
+        previews=True,
+        disease="lung cancer",
+        tcia_client=tcia,  # type: ignore[arg-type]
+        gdc_client=_FakeGdcClient(),  # type: ignore[arg-type]
+    )
+
+    series_dir = out_dir / "CT" / "uid-ct"
+    assert (series_dir / "1.dcm").is_file()
+    assert (series_dir / "2.dcm").is_file()
+    assert (series_dir / "1.png").is_file()
+    assert (series_dir / "2.png").is_file()
+    assert (series_dir / "preview.png").is_file()
+    assert Path(result["series"][0]["preview_path"]) == (series_dir / "preview.png").resolve()
+    assert len(result["series"][0]["png_paths"]) == 2

@@ -50,12 +50,14 @@ def make_roi_mask(
     use_llm: bool | None = None,
     spacing_zyx: tuple[float, float, float] | None = None,
     force_model_id: str | None = None,
+    force_seg_ckpt: str | None = None,
 ) -> tuple[np.ndarray, str, str, str]:
     """Create a segmentation mask via ``SegmentationAgent``.
 
     Returns ``(mask, backend, model_id, models_attempted)``.
     Feature extraction is separate (ImagingRadiomicsAgent / PyRadiomics).
     ``force_model_id`` skips LLM/rules ranking and runs only that catalog model.
+    ``force_seg_ckpt`` loads a fine-tuned checkpoint from ``--seg-ckpt``.
     """
     from agentic_radiogen.agents.segmentation import SegmentationAgent
 
@@ -66,6 +68,7 @@ def make_roi_mask(
         question=question,
         spacing_zyx=spacing_zyx,
         force_model_id=force_model_id,
+        force_seg_ckpt=force_seg_ckpt,
     )
     attempted = "|".join(result.attempts) if result.attempts else result.model_id
     return result.mask, result.backend, result.model_id, attempted

@@ -9,8 +9,24 @@ from scripts.visualize_segmentation import (
     _mask_slice_indices,
     _mpr_aspects,
     _mpr_indices,
+    _row_from_log,
 )
 from agentic_radiogen.data.tcia_client import TciaSeries
+
+
+def test_row_from_log_prefers_success_mask_over_discard_rows(tmp_path):
+    log = tmp_path / "segmentation_log.csv"
+    log.write_text(
+        "patient_id,image_path,diagnosis,segmentation_model,models_attempted,"
+        "mask_path,n_mask_voxels,status\n"
+        "TCGA-17-Z013,/tmp/a,,,,"",0,discarded: organ_fraction=0.2 < 0.4\n"
+        "TCGA-17-Z013,/tmp/b,lung,nnunet_msd_lung,nnunet_msd_lung:ok,"
+        "/tmp/mask.nii.gz,100,success\n",
+        encoding="utf-8",
+    )
+    row = _row_from_log(log, "TCGA-17-Z013")
+    assert row["status"] == "success"
+    assert row["mask_path"] == "/tmp/mask.nii.gz"
 
 
 def test_mpr_indices_use_mask_center():

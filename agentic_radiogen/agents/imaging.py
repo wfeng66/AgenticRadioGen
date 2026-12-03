@@ -84,8 +84,14 @@ class ImagingRadiomicsAgent:
     Also maps PyRadiomics feature names ↔ literature radiomic terms.
     """
 
-    def __init__(self, *, force_model_id: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        force_model_id: str | None = None,
+        force_seg_ckpt: str | None = None,
+    ) -> None:
         self.force_model_id = (force_model_id or "").strip() or None
+        self.force_seg_ckpt = (force_seg_ckpt or "").strip() or None
 
     def extract(self, bundle: ImageBundle) -> RadiomicMatrix:
         if not bundle.series:
@@ -210,6 +216,7 @@ class ImagingRadiomicsAgent:
                     disease=disease,
                     modality=modality,
                     force_model_id=self.force_model_id,
+                    force_seg_ckpt=self.force_seg_ckpt,
                     patient_id=getattr(series, "patient_id", None),
                 )
             )
@@ -234,6 +241,7 @@ class ImagingRadiomicsAgent:
         disease: str | None = None,
         modality: str = "CT",
         force_model_id: str | None = None,
+        force_seg_ckpt: str | None = None,
         patient_id: str | None = None,
     ) -> dict[str, float]:
         path = Path(local_path)
@@ -245,6 +253,7 @@ class ImagingRadiomicsAgent:
                 disease=disease,
                 modality=modality,
                 force_model_id=force_model_id,
+                force_seg_ckpt=force_seg_ckpt,
                 patient_id=patient_id,
             )
             return {
@@ -261,6 +270,7 @@ class ImagingRadiomicsAgent:
                 disease=disease,
                 modality=modality,
                 force_model_id=force_model_id,
+                force_seg_ckpt=force_seg_ckpt,
                 patient_id=patient_id,
             )
             return {

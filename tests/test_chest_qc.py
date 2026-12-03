@@ -6,8 +6,11 @@ import numpy as np
 
 from agentic_radiogen.imaging.chest_qc import (
     DEFAULT_ORGAN_FRACTION,
+    AirFractionSeriesScore,
+    choose_series_by_air_fraction,
     disease_requires_chest_ct,
     fraction_high_air_slices,
+    rank_series_by_air_fraction,
     series_meets_organ_fraction,
     volume_looks_like_chest_ct,
 )
@@ -81,3 +84,36 @@ def test_disease_requires_chest_for_luad() -> None:
         "lung cancer; lung adenocarcinoma (TCGA-LUAD)"
     )
     assert not disease_requires_chest_ct("glioblastoma")
+
+
+def test_choose_series_prefers_highest_air_fraction_not_image_count() -> None:
+    thick_low = AirFractionSeriesScore("uid-thick", air_frac=0.208, image_count=48)
+    mid_high = AirFractionSeriesScore("uid-mid", air_frac=0.538, image_count=26)
+    other = AirFractionSeriesScore("uid-other", air_frac=0.354, image_count=48)
+    picked = choose_series_by_air_fraction(
+        [thick_low, mid_high, other], organ_fraction=0.25
+    )
+    assert picked is not None and picked.series_uid == "uid-mid"
+    ranked = rank_series_by_air_fraction(
+        [thick_low, mid_high, other], organ_fraction=0.25
+    )
+    assert [c.series_uid for c in ranked] == ["uid-mid", "uid-other"]
+
+
+def test_choose_series_uses_image_count_when_air_fractions_similar() -> None:
+    a = AirFractionSeriesScore("uid-a", air_frac=0.52, image_count=20)
+    b = AirFractionSeriesScore("uid-b", air_frac=0.50, image_count=80)
+    picked = choose_series_by_air_fraction([a, b], organ_fraction=0.3)
+    assert picked is not None and picked.series_uid == "uid-b"
+
+
+def test_choose_series_skips_too_thin_top_air_fraction() -> None:
+    thin = AirFractionSeriesScore("uid-thin", air_frac=0.90, image_count=5)
+    thick = AirFractionSeriesScore("uid-thick", air_frac=0.88, image_count=40)
+    picked = choose_series_by_air_fraction([thin, thick], organ_fraction=0.3)
+    assert picked is not None and picked.series_uid == "uid-thick"
+    # At the 6-slice floor, a 6-slice top series is kept (not treated as too thin).
+    edge = AirFractionSeriesScore("uid-edge", air_frac=0.91, image_count=6)
+    other = AirFractionSeriesScore("uid-other", air_frac=0.40, image_count=40)
+    keep = choose_series_by_air_fraction([edge, other], organ_fraction=0.3)
+    assert keep is not None and keep.series_uid == "uid-edge"

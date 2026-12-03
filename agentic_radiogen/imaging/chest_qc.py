@@ -2,15 +2,35 @@
 
 Uses body-masked air (HU ≈ −1000…−400). ``--organ-fraction`` is the minimum
 share of slices with substantial intrapulmonary air (default 0.3).
+
+When several series pass the threshold, prefer the **highest air fraction**
+(disease-site lung FOV), not the thickest ImageCount. ImageCount is only a
+tie-break when fractions are similar, or when the top series is too thin.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 
 _HIGH_AIR_SLICE_THR = 0.30
 DEFAULT_ORGAN_FRACTION = 0.3
+# Treat air fractions within this gap as "similar" for ImageCount tie-breaks.
+AIR_FRAC_SIMILAR_DELTA = 0.05
+# Below this slice count, prefer another passer with enough volume when available.
+MIN_PREFERRED_AIR_FRAC_SLICES = 6
+
+
+@dataclass(frozen=True)
+class AirFractionSeriesScore:
+    """One downloaded series scored for ``--organ-fraction`` selection."""
+
+    series_uid: str
+    air_frac: float
+    image_count: int
+    series_dir: str | Path | None = None
 
 
 def fraction_high_air_slices(
@@ -55,6 +75,91 @@ def series_meets_organ_fraction(
     """Return ``(ok, high_air_slice_frac)`` vs ``--organ-fraction``."""
     frac = series_organ_fraction(series_dir)
     return frac >= float(organ_fraction), float(frac)
+
+
+def choose_series_by_air_fraction(
+    candidates: Sequence[AirFractionSeriesScore],
+    *,
+    organ_fraction: float = DEFAULT_ORGAN_FRACTION,
+    similar_delta: float = AIR_FRAC_SIMILAR_DELTA,
+    min_preferred_slices: int = MIN_PREFERRED_AIR_FRAC_SLICES,
+) -> AirFractionSeriesScore | None:
+    """Pick the best series among those meeting ``organ_fraction``.
+
+    Priority:
+    1. Highest ``air_frac`` (disease-site / lung FOV signal).
+    2. If the top series has fewer than ``min_preferred_slices``, prefer a
+       thicker passer (near the top air frac when possible).
+    3. If several passers have air frac within ``similar_delta`` of the best,
+       prefer higher ``image_count``.
+    """
+    ranked = rank_series_by_air_fraction(
+        candidates,
+        organ_fraction=organ_fraction,
+        similar_delta=similar_delta,
+        min_preferred_slices=min_preferred_slices,
+    )
+    return ranked[0] if ranked else None
+
+
+def rank_series_by_air_fraction(
+    candidates: Sequence[AirFractionSeriesScore],
+    *,
+    organ_fraction: float = DEFAULT_ORGAN_FRACTION,
+    similar_delta: float = AIR_FRAC_SIMILAR_DELTA,
+    min_preferred_slices: int = MIN_PREFERRED_AIR_FRAC_SLICES,
+) -> list[AirFractionSeriesScore]:
+    """Order passers for fetch retries: air-frac first, then ImageCount ties."""
+    ok = [
+        c
+        for c in candidates
+        if float(c.air_frac) >= float(organ_fraction)
+    ]
+    if not ok:
+        return []
+
+    def by_air_then_count(c: AirFractionSeriesScore) -> tuple:
+        return (-float(c.air_frac), -int(c.image_count or 0), c.series_uid)
+
+    best = sorted(ok, key=by_air_then_count)[0]
+    delta = float(similar_delta)
+    min_slices = int(min_preferred_slices)
+
+    if int(best.image_count or 0) < min_slices:
+        thick = [c for c in ok if int(c.image_count or 0) >= min_slices]
+        if thick:
+            near = [
+                c
+                for c in thick
+                if float(best.air_frac) - float(c.air_frac) <= delta
+            ]
+            pool = near if near else thick
+            primary = sorted(pool, key=by_air_then_count)[0]
+        else:
+            primary = best
+    else:
+        similar = [
+            c
+            for c in ok
+            if float(best.air_frac) - float(c.air_frac) <= delta
+        ]
+        if len(similar) > 1:
+            primary = sorted(
+                similar,
+                key=lambda c: (
+                    -int(c.image_count or 0),
+                    -float(c.air_frac),
+                    c.series_uid,
+                ),
+            )[0]
+        else:
+            primary = best
+
+    rest = sorted(
+        [c for c in ok if c.series_uid != primary.series_uid],
+        key=by_air_then_count,
+    )
+    return [primary, *rest]
 
 
 def volume_looks_like_chest_ct(

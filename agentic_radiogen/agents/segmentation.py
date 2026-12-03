@@ -277,10 +277,47 @@ class SegmentationAgent:
         question: str = "",
         spacing_zyx: tuple[float, float, float] | None = None,
         force_model_id: str | None = None,
+        force_seg_ckpt: str | Path | None = None,
     ) -> SegmentationResult:
         disease = (disease or "").strip() or "unknown"
         modality = (modality or "CT").strip().upper()
         force_id = (force_model_id or "").strip() or None
+        ckpt = (str(force_seg_ckpt).strip() if force_seg_ckpt else "") or None
+
+        if ckpt:
+            from agentic_radiogen.imaging.tumor_models.finetune_infer import (
+                run_seg_checkpoint_mask,
+            )
+
+            self.last_plan_rationale = f"forced by --seg-ckpt={ckpt}"
+            log(
+                f"[segmentation] Forced fine-tuned checkpoint '{ckpt}' "
+                f"(catalog ranking skipped)",
+                enabled=self.verbose,
+            )
+            mask, backend, model_id = run_seg_checkpoint_mask(
+                volume,
+                ckpt,
+                spacing_zyx=spacing_zyx,
+                force_model_id=force_id,
+                verbose=self.verbose,
+            )
+            mask_b = np.asarray(mask, dtype=bool)
+            if not mask_b.any():
+                raise RuntimeError(
+                    f"--seg-ckpt '{ckpt}' returned an empty mask"
+                )
+            qc = mask_qc_failure(volume, mask_b, disease=disease)
+            if qc:
+                raise RuntimeError(f"--seg-ckpt QC failed: {qc}")
+            return SegmentationResult(
+                mask=mask_b,
+                backend=backend,
+                model_id=model_id,
+                is_tumor_model=True,
+                note=f"seg-ckpt={ckpt}",
+                attempts=(f"{model_id}:ok",),
+            )
 
         if force_id:
             from agentic_radiogen.imaging.tumor_models.registry import get_model
