@@ -30,7 +30,9 @@ from agentic_radiogen.imaging.tumor_models.finetune.base import CasePair
 from agentic_radiogen.util.progress import log
 
 _PATIENT_RE = re.compile(r"^(R01|AMC)-[0-9A-Za-z]+$", re.IGNORECASE)
-_MIN_CT_SLICES = 8
+# No minimum slice count: keep every SEG-paired CT (user request). Even a
+# handful of slices is better than dropping the labeled case.
+_MIN_CT_SLICES = 1
 _SKIP_LOG_NAME = "_skip_log.json"
 
 
@@ -222,8 +224,6 @@ def _short_skip_reason(exc: BaseException) -> str:
         return "SEG present but could not pair to a CT series"
     if "empty" in msg.lower() and "mask" in msg.lower():
         return "SEG present but rasterized tumor mask is empty"
-    if "too few" in msg.lower():
-        return "incomplete CT (too few slices)"
     return msg[:160]
 
 
@@ -537,8 +537,19 @@ def _select_ct_and_seg(
             hit = _find_series_dir_by_uid(patient, ref_uid)
             if hit is not None:
                 return hit, seg_path
+            # Resolve by peeking SeriesInstanceUID (folder name may not contain UID).
+            for series in series_dirs:
+                if _folder_looks_like_seg(series):
+                    continue
+                mod, uid, _ = _peek_series(series, max_files=1)
+                if uid:
+                    by_uid[uid] = series
+                if uid == ref_uid and mod in {"CT", "DX", ""}:
+                    return series, seg_path
+            if ref_uid in by_uid:
+                return by_uid[ref_uid], seg_path
 
-    # Largest CT-like series under the patient.
+    # Fallback: largest non-SEG series (no minimum slice gate).
     seg_path = segs[0][0]
     scored: list[tuple[int, Path]] = []
     for d in ct_dirs:
@@ -546,10 +557,11 @@ def _select_ct_and_seg(
         if n >= _MIN_CT_SLICES:
             scored.append((n, d))
     if not scored:
-        # Last resort: peek modalities.
         for series in series_dirs:
+            if _folder_looks_like_seg(series):
+                continue
             mod, _, _ = _peek_series(series, max_files=1)
-            if mod == "CT":
+            if mod in {"CT", "DX", ""}:
                 scored.append((_count_dicom_fast(series), series))
     if not scored:
         return None, seg_path
@@ -721,8 +733,8 @@ def _load_ct_for_seg(
         if mod not in {"CT", "DX"}:
             continue
         slices.append(ds)
-    if len(slices) < _MIN_CT_SLICES:
-        raise ValueError(f"too few CT slices in {series_dir} ({len(slices)})")
+    if not slices:
+        raise ValueError(f"no readable CT slices in {series_dir}")
 
     # Prefer the acquisition referenced by the SEG when slices overlap in z.
     acq_counter: Counter = Counter()
@@ -743,8 +755,8 @@ def _load_ct_for_seg(
         if z not in by_z or priority > by_z[z][0]:
             by_z[z] = (priority, ds)
     ordered = [item[1] for item in sorted(by_z.values(), key=lambda t: _z_of(t[1]))]
-    if len(ordered) < _MIN_CT_SLICES:
-        raise ValueError(f"too few unique-z CT slices in {series_dir}")
+    if not ordered:
+        raise ValueError(f"no stackable CT slices in {series_dir}")
 
     arrays = []
     sop_to_index: dict[str, int] = {}
