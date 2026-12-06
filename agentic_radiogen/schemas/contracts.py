@@ -28,6 +28,7 @@ class DataRequest(BaseModel):
     filters: dict[str, Any] = Field(default_factory=dict)
     max_patients: int = 24
     organ_fraction: float = 0.3
+    cut_ratio: float = 0.35
     max_genes: int | None = None
     min_altered: int = 4
     estimated_patient_count: int | None = None

@@ -36,17 +36,20 @@ _MIN_CT_SLICES = 1
 _SKIP_LOG_NAME = "_skip_log.json"
 
 
-def looks_like_nsclc_root(root: Path) -> bool:
+def looks_like_nsclc_root(
+    root: Path, *, patient_re: re.Pattern[str] | None = None
+) -> bool:
     """True for an NSCLC-Radiogenomics patient tree (not a NIfTI cache)."""
+    pat = patient_re or _PATIENT_RE
     if not root.is_dir():
         return False
     if root.name.lower() == "_finetune_cache":
         return False
-    if (root / _SKIP_LOG_NAME).is_file() and _cache_looks_nifti_only(root):
+    if (root / _SKIP_LOG_NAME).is_file() and _cache_looks_nifti_only(
+        root, patient_re=pat
+    ):
         return False
-    hits = sum(
-        1 for p in root.iterdir() if p.is_dir() and _PATIENT_RE.match(p.name)
-    )
+    hits = sum(1 for p in root.iterdir() if p.is_dir() and pat.match(p.name))
     if hits >= 2:
         return True
     # Nested ``NSCLC Radiogenomics`` / ``NSCLC_Radiogenomics`` folder.
@@ -55,15 +58,18 @@ def looks_like_nsclc_root(root: Path) -> bool:
             continue
         low = child.name.lower().replace(" ", "_").replace("-", "_")
         if "nsclc" in low and "radiogenomic" in low:
-            return looks_like_nsclc_root(child)
+            return looks_like_nsclc_root(child, patient_re=pat)
     return False
 
 
-def _cache_looks_nifti_only(root: Path) -> bool:
+def _cache_looks_nifti_only(
+    root: Path, *, patient_re: re.Pattern[str] | None = None
+) -> bool:
+    pat = patient_re or _PATIENT_RE
     checked = 0
     nifti = 0
     for child in root.iterdir():
-        if not child.is_dir() or not _PATIENT_RE.match(child.name):
+        if not child.is_dir() or not pat.match(child.name):
             continue
         checked += 1
         if (child / "image.nii.gz").is_file() or (child / "label.nii.gz").is_file():
@@ -79,10 +85,26 @@ def discover_nsclc_cases(
     cache_dir: Path | None = None,
     max_cases: int | None = None,
     verbose: bool = True,
+    patient_re: re.Pattern[str] | None = None,
+    log_tag: str = "nsclc",
+    keep_tumor_segments_only: bool = False,
 ) -> list[CasePair]:
-    """Convert / reuse NSCLC CT+SEG into CasePair NIfTI paths."""
-    root = _resolve_nsclc_dicom_root(Path(root).expanduser().resolve())
-    if root is None or not looks_like_nsclc_root(root):
+    """Convert / reuse NSCLC CT+SEG into CasePair NIfTI paths.
+
+    Parameters
+    ----------
+    patient_re:
+        Override patient-folder regex (default ``R01|AMC-*``). NSCLC-Radiomics
+        passes ``LUNG1-*``.
+    keep_tumor_segments_only:
+        When True, keep only Neoplasm/GTV/tumor SEG frames (needed for
+        NSCLC-Radiomics multi-organ SEG objects).
+    """
+    pat = patient_re or _PATIENT_RE
+    root = _resolve_nsclc_dicom_root(
+        Path(root).expanduser().resolve(), patient_re=pat
+    )
+    if root is None or not looks_like_nsclc_root(root, patient_re=pat):
         return []
     _require_dicom_deps()
 
@@ -95,20 +117,23 @@ def discover_nsclc_cases(
         cache = root
     cache.mkdir(parents=True, exist_ok=True)
 
+    if max_cases is None:
+        max_cases = _max_cases_env()
+
     prev_skips = _load_skip_log(cache)
     if prev_skips and verbose:
         log(
-            f"[finetune:nsclc] Re-checking {len(prev_skips)} patient(s) skipped "
+            f"[finetune:{log_tag}] Re-checking {len(prev_skips)} patient(s) skipped "
             "in a previous run.",
             enabled=True,
         )
 
     # Global SEG index (NBIA metadata.csv + folder-name heuristics). Only ~144/211
     # subjects have DICOM-SEG; AMC-* often have CT/PET only (AIM ≠ pixel mask).
-    seg_index = build_seg_index(root, verbose=verbose)
+    seg_index = build_seg_index(root, verbose=verbose, patient_re=pat, log_tag=log_tag)
 
     patients = sorted(
-        p for p in root.iterdir() if p.is_dir() and _PATIENT_RE.match(p.name)
+        p for p in root.iterdir() if p.is_dir() and pat.match(p.name)
     )
     if max_cases is not None:
         patients = patients[: max(0, int(max_cases))]
@@ -130,13 +155,15 @@ def discover_nsclc_cases(
                 verbose=verbose,
                 force_retry=force_retry,
                 seg_entries=seg_index.get(pid.upper(), []),
+                log_tag=log_tag,
+                keep_tumor_segments_only=keep_tumor_segments_only,
             )
         except Exception as exc:
             skipped += 1
             reason = _short_skip_reason(exc)
             skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
             new_skip_log[pid] = reason
-            log(f"[finetune:nsclc] skip {pid}: {reason}", enabled=verbose)
+            log(f"[finetune:{log_tag}] skip {pid}: {reason}", enabled=verbose)
             continue
         if pair is None:
             skipped += 1
@@ -149,7 +176,7 @@ def discover_nsclc_cases(
             n_new += 1
         if verbose and (i % 25 == 0 or i == len(patients)):
             log(
-                f"[finetune:nsclc] progress {i}/{len(patients)}: "
+                f"[finetune:{log_tag}] progress {i}/{len(patients)}: "
                 f"ok={len(cases)} (cache_hit={n_cache_hit}, newly_converted={n_new}), "
                 f"skipped={skipped}",
                 enabled=True,
@@ -160,9 +187,9 @@ def discover_nsclc_cases(
         summary = "; ".join(
             f"{n}× {msg}" for msg, n in sorted(skip_reasons.items(), key=lambda x: -x[1])
         )
-        log(f"[finetune:nsclc] skip reasons: {summary}", enabled=True)
+        log(f"[finetune:{log_tag}] skip reasons: {summary}", enabled=True)
     log(
-        f"[finetune:nsclc] Ready {len(cases)} labeled cases under {cache} "
+        f"[finetune:{log_tag}] Ready {len(cases)} labeled cases under {cache} "
         f"(attempted={len(patients)}, cache_hit={n_cache_hit}, "
         f"newly_converted={n_new}, skipped={skipped}). "
         "Source DICOM trees are read-only; only _finetune_cache/ is written.",
@@ -171,26 +198,39 @@ def discover_nsclc_cases(
     return cases
 
 
-def _resolve_nsclc_dicom_root(root: Path) -> Path | None:
-    if looks_like_nsclc_root(root):
+def _resolve_nsclc_dicom_root(
+    root: Path, *, patient_re: re.Pattern[str] | None = None
+) -> Path | None:
+    pat = patient_re or _PATIENT_RE
+    if looks_like_nsclc_root(root, patient_re=pat):
         # Prefer nested collection folder when present.
         for child in sorted(root.iterdir()) if root.is_dir() else []:
             if not child.is_dir():
                 continue
             low = child.name.lower().replace(" ", "_").replace("-", "_")
-            if "nsclc" in low and "radiogenomic" in low and looks_like_nsclc_root(child):
+            if (
+                "nsclc" in low
+                and "radiogenomic" in low
+                and looks_like_nsclc_root(child, patient_re=pat)
+            ):
                 return child
-        if any(p.is_dir() and _PATIENT_RE.match(p.name) for p in root.iterdir()):
+            if (
+                "nsclc" in low
+                and "radiomics" in low
+                and looks_like_nsclc_root(child, patient_re=pat)
+            ):
+                return child
+        if any(p.is_dir() and pat.match(p.name) for p in root.iterdir()):
             return root
     for child in sorted(root.iterdir()) if root.is_dir() else []:
         if not child.is_dir():
             continue
         low = child.name.lower().replace(" ", "_").replace("-", "_")
         if "nsclc" in low and ("radiogenomic" in low or "radiomics" in low):
-            hit = _resolve_nsclc_dicom_root(child)
+            hit = _resolve_nsclc_dicom_root(child, patient_re=pat)
             if hit is not None:
                 return hit
-    return root if looks_like_nsclc_root(root) else None
+    return root if looks_like_nsclc_root(root, patient_re=pat) else None
 
 
 def _require_dicom_deps() -> None:
@@ -234,6 +274,8 @@ def _ensure_patient_pair(
     verbose: bool,
     force_retry: bool = False,
     seg_entries: list[dict] | None = None,
+    log_tag: str = "nsclc",
+    keep_tumor_segments_only: bool = False,
 ) -> tuple[CasePair | None, str]:
     out_dir = cache / patient.name
     image_path = out_dir / "image.nii.gz"
@@ -247,7 +289,7 @@ def _ensure_patient_pair(
 
     if force_retry:
         log(
-            f"[finetune:nsclc] retry {patient.name}: was skipped previously; "
+            f"[finetune:{log_tag}] retry {patient.name}: was skipped previously; "
             "re-checking CT/SEG",
             enabled=verbose,
         )
@@ -264,7 +306,12 @@ def _ensure_patient_pair(
         raise FileNotFoundError("SEG present but could not pair to a CT series")
 
     volume, spacing, geometry = _load_ct_for_seg(ct_dir, seg_path)
-    mask = _rasterize_dicom_seg(seg_path, volume.shape, geometry)
+    keep_segs = (
+        _tumor_segment_numbers(seg_path) if keep_tumor_segments_only else None
+    )
+    mask = _rasterize_dicom_seg(
+        seg_path, volume.shape, geometry, keep_segment_numbers=keep_segs
+    )
     if not np.any(mask):
         raise RuntimeError(f"empty tumor mask from {seg_path.name}")
 
@@ -274,8 +321,9 @@ def _ensure_patient_pair(
     _save_nifti(image_path, volume.astype(np.float32), spacing_zyx=spacing)
     _save_nifti(label_path, mask.astype(np.uint8), spacing_zyx=spacing)
     log(
-        f"[finetune:nsclc] convert {patient.name}: ct={ct_dir.name} "
-        f"seg={seg_path.name} shape={volume.shape} tumor_voxels={int(mask.sum())}",
+        f"[finetune:{log_tag}] convert {patient.name}: ct={ct_dir.name} "
+        f"seg={seg_path.name} shape={volume.shape} tumor_voxels={int(mask.sum())}"
+        + (f" segments={sorted(keep_segs)}" if keep_segs else ""),
         enabled=verbose,
     )
     return (
@@ -284,45 +332,51 @@ def _ensure_patient_pair(
     )
 
 
-def build_seg_index(root: Path, *, verbose: bool = True) -> dict[str, list[dict]]:
+def build_seg_index(
+    root: Path,
+    *,
+    verbose: bool = True,
+    patient_re: re.Pattern[str] | None = None,
+    log_tag: str = "nsclc",
+) -> dict[str, list[dict]]:
     """Map PATIENT_ID → [{series_uid, series_dir, source}, ...].
 
     Sources (in order):
     1. NBIA ``metadata.csv`` / similar (Modality=SEG) under root or parents
     2. Series folders whose names look like SEG / Segmentation
     """
+    pat = patient_re or _PATIENT_RE
     index: dict[str, list[dict]] = {}
     if verbose:
         log(
-            f"[finetune:nsclc] Building SEG index under {root} "
+            f"[finetune:{log_tag}] Building SEG index under {root} "
             "(metadata.csv + SEG folder names)…",
             enabled=True,
         )
-    uid_map = _build_series_uid_path_map(root)
+    uid_map = _build_series_uid_path_map(root, patient_re=pat)
     csv_hits = 0
     for csv_path in _annotation_csv_candidates(root):
         n = _index_seg_from_metadata_csv(csv_path, uid_map, index)
         csv_hits += n
         if n and verbose:
             log(
-                f"[finetune:nsclc] Indexed {n} SEG series from {csv_path}",
+                f"[finetune:{log_tag}] Indexed {n} SEG series from {csv_path}",
                 enabled=True,
             )
 
-    folder_hits = _index_seg_from_folder_names(root, index)
+    folder_hits = _index_seg_from_folder_names(root, index, patient_re=pat)
     if verbose:
         n_subj = len(index)
         n_seg = sum(len(v) for v in index.values())
         log(
-            f"[finetune:nsclc] SEG index: {n_seg} series / {n_subj} subjects "
+            f"[finetune:{log_tag}] SEG index: {n_seg} series / {n_subj} subjects "
             f"(csv_rows={csv_hits}, folder_hits={folder_hits}). "
-            "Subjects without SEG (common for many AMC-*) will be skipped. "
-            "AIM XML is semantic-only and is not used as a pixel mask.",
+            "Subjects without SEG will be skipped.",
             enabled=True,
         )
         if n_subj == 0:
             log(
-                "[finetune:nsclc] WARNING: no SEG series found. Check that the "
+                f"[finetune:{log_tag}] WARNING: no SEG series found. Check that the "
                 "NBIA download includes Modality=SEG and/or that metadata.csv "
                 "sits next to the collection folder.",
                 enabled=True,
@@ -330,11 +384,14 @@ def build_seg_index(root: Path, *, verbose: bool = True) -> dict[str, list[dict]
     return index
 
 
-def _build_series_uid_path_map(root: Path) -> dict[str, Path]:
+def _build_series_uid_path_map(
+    root: Path, *, patient_re: re.Pattern[str] | None = None
+) -> dict[str, Path]:
     """One-pass map of SeriesInstanceUID-ish folder names → series directory."""
+    pat = patient_re or _PATIENT_RE
     out: dict[str, Path] = {}
     for patient in root.iterdir():
-        if not patient.is_dir() or not _PATIENT_RE.match(patient.name):
+        if not patient.is_dir() or not pat.match(patient.name):
             continue
         for series in _iter_series_dirs(patient):
             # Exact folder name may be the UID.
@@ -419,11 +476,15 @@ def _index_seg_from_metadata_csv(
 
 
 def _index_seg_from_folder_names(
-    root: Path, index: dict[str, list[dict]]
+    root: Path,
+    index: dict[str, list[dict]],
+    *,
+    patient_re: re.Pattern[str] | None = None,
 ) -> int:
+    pat = patient_re or _PATIENT_RE
     hits = 0
     for patient in root.iterdir():
-        if not patient.is_dir() or not _PATIENT_RE.match(patient.name):
+        if not patient.is_dir() or not pat.match(patient.name):
             continue
         pid = patient.name.upper()
         for series in _iter_series_dirs(patient):
@@ -462,20 +523,31 @@ def _folder_looks_like_ct(series_dir: Path) -> bool:
     return "ct" in n or "chest" in n or "thorax" in n or "lung" in n
 
 
-def _find_series_dir_by_uid(search_root: Path, series_uid: str) -> Path | None:
+def _find_series_dir_by_uid(
+    search_root: Path,
+    series_uid: str,
+    *,
+    patient_re: re.Pattern[str] | None = None,
+) -> Path | None:
     if not search_root.is_dir() or not series_uid:
         return None
+    pat = patient_re or _PATIENT_RE
     # Prefer patient-local series dirs (avoid full-tree rglob).
-    if _PATIENT_RE.match(search_root.name):
+    # Match any known NSCLC patient id style when called on a patient folder.
+    if (
+        pat.match(search_root.name)
+        or _PATIENT_RE.match(search_root.name)
+        or re.match(r"^LUNG1-\d+$", search_root.name, re.I)
+    ):
         for series in _iter_series_dirs(search_root):
             if series.name == series_uid or series_uid in series.name:
                 return series
         return None
     # Limited depth walk from a collection root.
     for patient in search_root.iterdir():
-        if not patient.is_dir() or not _PATIENT_RE.match(patient.name):
+        if not patient.is_dir() or not pat.match(patient.name):
             continue
-        hit = _find_series_dir_by_uid(patient, series_uid)
+        hit = _find_series_dir_by_uid(patient, series_uid, patient_re=pat)
         if hit is not None:
             return hit
     return None
@@ -549,10 +621,16 @@ def _select_ct_and_seg(
             if ref_uid in by_uid:
                 return by_uid[ref_uid], seg_path
 
-    # Fallback: largest non-SEG series (no minimum slice gate).
+    # Fallback: largest CT series (ignore PT / RTSTRUCT / SEG; no min-slice gate).
     seg_path = segs[0][0]
     scored: list[tuple[int, Path]] = []
+    _non_ct = {"SEG", "PT", "PET", "RTSTRUCT", "RTDOSE", "RTPLAN", "MR", "NM"}
     for d in ct_dirs:
+        mod, _, _ = _peek_series(d, max_files=1)
+        if mod in _non_ct:
+            continue
+        if mod and mod not in {"CT", "DX", ""}:
+            continue
         n = _count_dicom_fast(d)
         if n >= _MIN_CT_SLICES:
             scored.append((n, d))
@@ -561,6 +639,8 @@ def _select_ct_and_seg(
             if _folder_looks_like_seg(series):
                 continue
             mod, _, _ = _peek_series(series, max_files=1)
+            if mod in _non_ct:
+                continue
             if mod in {"CT", "DX", ""}:
                 scored.append((_count_dicom_fast(series), series))
     if not scored:
@@ -804,8 +884,51 @@ def _z_of(ds) -> float:  # type: ignore[no-untyped-def]
             return 0.0
 
 
+_TUMOR_SEG_RE = re.compile(
+    r"(neoplasm|gtv|g\.?t\.?v|tumor|tumour|gross\s*tumor|lesion|mass|cancer)",
+    re.IGNORECASE,
+)
+
+
+def _tumor_segment_numbers(seg_path: Path) -> set[int] | None:
+    """Return SEG segment numbers that look like primary tumor / GTV.
+
+    NSCLC-Radiomics SEG objects also contain lung / cord / heart; those must
+    be excluded for tumor-segmentation fine-tuning. Returns ``None`` when no
+    tumor-like label is found (caller keeps all frames).
+    """
+    import pydicom
+
+    try:
+        seg = pydicom.dcmread(str(seg_path), stop_before_pixels=True, force=True)
+    except Exception:
+        return None
+    keep: set[int] = set()
+    for item in getattr(seg, "SegmentSequence", None) or []:
+        try:
+            num = int(getattr(item, "SegmentNumber", 0) or 0)
+        except Exception:
+            continue
+        if num <= 0:
+            continue
+        label = " ".join(
+            str(x)
+            for x in (
+                getattr(item, "SegmentLabel", "") or "",
+                getattr(item, "SegmentDescription", "") or "",
+            )
+        )
+        if _TUMOR_SEG_RE.search(label):
+            keep.add(num)
+    return keep or None
+
+
 def _rasterize_dicom_seg(
-    seg_path: Path, shape_zyx: tuple[int, ...], geometry: dict
+    seg_path: Path,
+    shape_zyx: tuple[int, ...],
+    geometry: dict,
+    *,
+    keep_segment_numbers: set[int] | None = None,
 ) -> np.ndarray:
     """Convert DICOM-SEG frames into a binary mask aligned to the CT volume."""
     import pydicom
@@ -838,6 +961,15 @@ def _rasterize_dicom_seg(
     per_frame = getattr(seg, "PerFrameFunctionalGroupsSequence", None) or []
 
     for frame, frame_group in zip(frames, per_frame):
+        if keep_segment_numbers is not None:
+            try:
+                seg_num = int(
+                    frame_group.SegmentIdentificationSequence[0].ReferencedSegmentNumber
+                )
+            except Exception:
+                continue
+            if seg_num not in keep_segment_numbers:
+                continue
         frame_mask = np.asarray(frame).astype(bool)
         z: int | None = None
         try:

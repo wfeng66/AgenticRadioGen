@@ -138,7 +138,7 @@ def test_fetch_tries_next_series_after_organ_gate_fail(
 
     calls = {"n": 0}
 
-    def fake_verify(series_dir, *, organ_keywords, min_voxels=1000):
+    def fake_verify(series_dir, *, organ_keywords, min_voxels=1000, keep_arrays=False):
         calls["n"] += 1
         uid = Path(series_dir).name
         if uid == "uid-bad":
@@ -164,6 +164,10 @@ def test_fetch_tries_next_series_after_organ_gate_fail(
     monkeypatch.setattr(
         "agentic_radiogen.data.live_catalog.expected_organ_keywords",
         lambda *a, **k: ("lung",),
+    )
+    monkeypatch.setattr(
+        "agentic_radiogen.data.live_catalog._wants_chest_ct",
+        lambda *a, **k: False,
     )
     monkeypatch.setattr(
         "agentic_radiogen.data.live_catalog.extract_series_features",

@@ -167,6 +167,7 @@ class DataMatcherAgent:
             raise DownloadDeniedError("Download gate denied the question-scoped fetch")
         log(f"[fetch] Starting question-scoped fetch for {preview.n_paired} patients")
         organ_fraction = float(getattr(request, "organ_fraction", 0.3) or 0.3)
+        cut_ratio = float(getattr(request, "cut_ratio", 0.35) or 0.35)
         apply = getattr(self.catalog, "apply_request_options", None)
         if callable(apply):
             try:
@@ -179,17 +180,30 @@ class DataMatcherAgent:
                     keyword_match=bool(request.filters.get("keyword_match")),
                     matcher_backend=self._matcher_backend,
                     organ_fraction=organ_fraction,
+                    cut_ratio=cut_ratio,
                 )
             except TypeError:
-                apply(
-                    max_genes=request.max_genes,
-                    min_altered=request.min_altered,
-                    disease_query=str(
-                        request.filters.get("disease_query") or request.disease
-                    ),
-                    keyword_match=bool(request.filters.get("keyword_match")),
-                    matcher_backend=self._matcher_backend,
-                )
+                try:
+                    apply(
+                        max_genes=request.max_genes,
+                        min_altered=request.min_altered,
+                        disease_query=str(
+                            request.filters.get("disease_query") or request.disease
+                        ),
+                        keyword_match=bool(request.filters.get("keyword_match")),
+                        matcher_backend=self._matcher_backend,
+                        organ_fraction=organ_fraction,
+                    )
+                except TypeError:
+                    apply(
+                        max_genes=request.max_genes,
+                        min_altered=request.min_altered,
+                        disease_query=str(
+                            request.filters.get("disease_query") or request.disease
+                        ),
+                        keyword_match=bool(request.filters.get("keyword_match")),
+                        matcher_backend=self._matcher_backend,
+                    )
         # Persist gene_source so fetch logs distinguish literature vs explicit --genes.
         intermediate = getattr(self.catalog, "last_intermediate", None)
         if isinstance(intermediate, dict) and request.filters.get("gene_source"):
@@ -216,10 +230,20 @@ class DataMatcherAgent:
                     ordered,
                     target_count=target,
                     organ_fraction=organ_fraction,
+                    cut_ratio=cut_ratio,
                 )
             )
         except TypeError:
-            records = list(fetch_fn(preview.patient_ids))
+            try:
+                records = list(
+                    fetch_fn(
+                        ordered,
+                        target_count=target,
+                        organ_fraction=organ_fraction,
+                    )
+                )
+            except TypeError:
+                records = list(fetch_fn(preview.patient_ids))
         fetched_ids = {record.patient_id for record in records}
         if not fetched_ids and preview.patient_ids:
             raise ValueError(

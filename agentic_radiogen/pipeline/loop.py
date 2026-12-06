@@ -59,6 +59,7 @@ class DiscoveryLoop:
         max_iterations: int = 3,
         max_patients: int | None = None,
         organ_fraction: float | None = None,
+        cut_ratio: float | None = None,
         max_genes: int | None = None,
         min_altered: int | None = None,
         max_papers: int | None = None,
@@ -75,6 +76,7 @@ class DiscoveryLoop:
         self.max_iterations = max_iterations
         self.max_patients = max_patients
         self.organ_fraction = organ_fraction
+        self.cut_ratio = cut_ratio
         self.max_genes = max_genes
         self.min_altered = min_altered
         self.patient_ids = list(patient_ids or [])
@@ -91,6 +93,8 @@ class DiscoveryLoop:
             updates["max_patients"] = self.max_patients
         if self.organ_fraction is not None:
             updates["organ_fraction"] = float(self.organ_fraction)
+        if self.cut_ratio is not None:
+            updates["cut_ratio"] = float(self.cut_ratio)
         if self.max_genes is not None:
             updates["max_genes"] = self.max_genes
         if self.min_altered is not None:

@@ -253,16 +253,88 @@ def _overlay_pet(ax, pet_slice: np.ndarray) -> None:
     )
 
 
-def _load_mask(path: Path, volume_shape: tuple[int, ...]) -> np.ndarray:
+def _load_mask_array(path: Path) -> np.ndarray:
+    """Load a mask without requiring it to match the CT shape yet."""
     path = _resolve_path(path)
     if not path.is_file():
         raise SystemExit(f"Mask not found: {path}")
-    mask = (_load_array_zyx(path) > 0).astype(np.float32)
+    return (_load_array_zyx(path) > 0).astype(np.float32)
+
+
+def _load_mask(path: Path, volume_shape: tuple[int, ...]) -> np.ndarray:
+    mask = _load_mask_array(path)
     if mask.shape != volume_shape:
         raise SystemExit(
             f"Mask shape {mask.shape} does not match volume {volume_shape}"
         )
     return mask
+
+
+def _parse_organ_cut_bbox(status: str | None) -> tuple[slice, slice, slice] | None:
+    from agentic_radiogen.imaging.organ_cut import parse_organ_cut_bbox
+
+    return parse_organ_cut_bbox(status)
+
+
+def _apply_organ_cut_to_match_mask(
+    volume: np.ndarray,
+    mask_shape: tuple[int, ...],
+    *,
+    status: str = "",
+    mask_path: Path | None = None,
+    pet_volume: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, str]:
+    """Crop full-FOV CT/PET to the organ-cut bbox when the mask is cropped.
+
+    Organ-cut radiomics saves the tumor mask on the cropped CT. Older logs still
+    point ``image_path`` at the full DICOM series; use ``organ_cut=z[..],y[..],x[..]``
+    in status (or a sibling ``*_cut.nii.gz``) so shapes align for visualization.
+    """
+    if tuple(volume.shape) == tuple(mask_shape):
+        return volume, pet_volume, ""
+
+    bbox = _parse_organ_cut_bbox(status)
+    if bbox is not None:
+        cropped = np.ascontiguousarray(volume[bbox])
+        if cropped.shape == tuple(mask_shape):
+            pet_c = None
+            if pet_volume is not None:
+                if tuple(pet_volume.shape) == tuple(volume.shape):
+                    pet_c = np.ascontiguousarray(pet_volume[bbox])
+                elif tuple(pet_volume.shape) == tuple(mask_shape):
+                    pet_c = pet_volume
+                else:
+                    print(
+                        "WARNING: PET shape does not match CT before/after organ-cut; "
+                        "showing CT/mask only",
+                        file=sys.stderr,
+                    )
+                    pet_c = None
+            zsl, ysl, xsl = bbox
+            note = (
+                f"applied organ-cut crop z[{zsl.start}:{zsl.stop}],"
+                f"y[{ysl.start}:{ysl.stop}],x[{xsl.start}:{xsl.stop}] "
+                f"→ {cropped.shape}"
+            )
+            return cropped, pet_c, note
+
+    if mask_path is not None:
+        mask_resolved = _resolve_path(mask_path)
+        stem = mask_resolved.name
+        if stem.endswith(".nii.gz"):
+            cut_cand = mask_resolved.with_name(stem[: -len(".nii.gz")] + "_cut.nii.gz")
+        else:
+            cut_cand = mask_resolved.with_name(mask_resolved.stem + "_cut.nii.gz")
+        if cut_cand.is_file():
+            cut_vol, _ = _load_volume_and_spacing(cut_cand)
+            if tuple(cut_vol.shape) == tuple(mask_shape):
+                return cut_vol, None, f"loaded organ-cut CT {cut_cand}"
+
+    raise SystemExit(
+        f"Mask shape {mask_shape} does not match volume {volume.shape}. "
+        "Re-run with --cut-ratio/--store-segm so a cropped CT is saved, "
+        "or ensure status contains organ_cut=z[a:b],y[c:d],x[e:f]."
+    )
 
 
 def _best_mask_slice(mask: np.ndarray) -> int:
@@ -496,6 +568,7 @@ def visualize(
     mpr: bool = False,
     series_uid: str = "",
     pet_image_path: Path | None = None,
+    status: str = "",
 ) -> None:
     import matplotlib.pyplot as plt
 
@@ -504,17 +577,34 @@ def visualize(
     volume, spacing_zyx = _load_volume_and_spacing(image_path)
     if volume.ndim != 3:
         raise SystemExit(f"Expected 3D volume, got shape {volume.shape}")
+    # Load mask first so we can crop full-FOV CT/PET to an organ-cut mask.
+    mask_raw = _load_mask_array(mask_path)
     pet_volume = None
     if pet_image_path is not None:
         pet_image_path = _resolve_path(pet_image_path)
         try:
+            # Align PET to the on-disk CT geometry (full DICOM or cut NIfTI).
             pet_volume = _load_pet_in_ct_space(image_path, pet_image_path, volume)
         except (ImportError, ValueError, RuntimeError) as exc:
             print(
                 f"WARNING: Cannot display PET with CT ({exc}); showing CT/mask only",
                 file=sys.stderr,
             )
-    mask = _load_mask(mask_path, volume.shape)
+    if tuple(mask_raw.shape) != tuple(volume.shape):
+        volume, pet_volume, cut_note = _apply_organ_cut_to_match_mask(
+            volume,
+            mask_raw.shape,
+            status=status or title,
+            mask_path=mask_path,
+            pet_volume=pet_volume,
+        )
+        if cut_note:
+            print(f"organ-cut viz: {cut_note}")
+    mask = mask_raw
+    if mask.shape != volume.shape:
+        raise SystemExit(
+            f"Mask shape {mask.shape} does not match volume {volume.shape}"
+        )
     n_vox = int(mask.sum())
     nonempty = np.where(mask.reshape(mask.shape[0], -1).sum(axis=1) > 0)[0]
     uid = (series_uid or "").strip() or _series_uid_from_row({}, image_path)
@@ -700,10 +790,13 @@ def main() -> None:
     title = ""
     series_uid = ""
     patient_id = ""
+    status = ""
+    dicom_image_path: Path | None = None
     if args.log:
         row = _row_from_log(args.log, args.patient_id)
         image_path = Path(row["image_path"])
         mask_path = Path(row["mask_path"]) if row.get("mask_path") else None
+        status = str(row.get("status") or "")
         series_uid = _series_uid_from_row(row, image_path)
         patient_id = str(row.get("patient_id") or args.patient_id or "").strip()
         title = (
@@ -715,15 +808,23 @@ def main() -> None:
                 f"No mask_path in log for {row.get('patient_id')}. "
                 "Re-run with --store-segm."
             )
+        # Keep DICOM folder for PET study lookup when image_path is a cut NIfTI.
+        if image_path.is_dir() or "tcia" in str(image_path).replace("\\", "/").lower():
+            dicom_image_path = image_path
+        elif series_uid:
+            cand = Path("data_cache/tcia") / series_uid
+            if cand.is_dir():
+                dicom_image_path = cand
     if image_path is None or mask_path is None:
         raise SystemExit("Provide --image and --mask, or --log [--patient-id]")
     if not series_uid:
         series_uid = _series_uid_from_row({}, image_path)
     pet_image_path = args.pet_image
     if pet_image_path is None and not args.no_auto_pet:
+        pet_lookup = dicom_image_path or image_path
         try:
             pet_image_path, pet_message = _discover_pet_series(
-                image_path=image_path,
+                image_path=pet_lookup,
                 patient_id=patient_id,
                 series_uid=series_uid,
             )
@@ -736,8 +837,18 @@ def main() -> None:
             else:
                 print(f"PET: {pet_message}")
 
+    # If log points at a cut NIfTI, still align PET using the original DICOM CT.
+    viz_ct_path = image_path
+    if (
+        pet_image_path is not None
+        and dicom_image_path is not None
+        and Path(image_path).suffix.lower() in {".gz", ".nii", ".npy"}
+    ):
+        # Load PET against full DICOM CT geometry, then organ-cut crop in visualize().
+        viz_ct_path = dicom_image_path
+
     visualize(
-        image_path=image_path,
+        image_path=viz_ct_path,
         mask_path=mask_path,
         slice_index=args.slice_index,
         out=args.out,
@@ -746,6 +857,7 @@ def main() -> None:
         mpr=args.mpr,
         series_uid=series_uid,
         pet_image_path=pet_image_path,
+        status=status,
     )
 
 

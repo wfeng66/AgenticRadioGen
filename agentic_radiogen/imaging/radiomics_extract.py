@@ -14,7 +14,7 @@ import numpy as np
 from agentic_radiogen.imaging.segment import make_roi_mask
 
 _RADIOMICS_CACHE = "radiomics_features.json"
-_CACHE_VERSION = 5  # disease-aware ROI + PyRadiomics
+_CACHE_VERSION = 6  # disease-aware ROI + optional organ cut crop
 logger = logging.getLogger(__name__)
 
 
@@ -35,16 +35,24 @@ def extract_series_features(
     patient_id: str | None = None,
     force_model_id: str | None = None,
     force_seg_ckpt: str | None = None,
+    volume: np.ndarray | None = None,
+    spacing_zyx: tuple[float, float, float] | None = None,
+    organ_cut: bool = False,
+    organ_cut_bbox: str | None = None,
 ) -> dict[str, Any]:
     root = Path(series_dir)
     cache_path = root / _RADIOMICS_CACHE
     dkey = _disease_key(disease)
+    cut_key = "cut1" if organ_cut else "cut0"
+    if organ_cut and organ_cut_bbox:
+        cut_key = f"cut1:{organ_cut_bbox}"
     segm_out = Path(segm_dir) if segm_dir else Path.cwd() / "segm_rslt"
     stem = _segm_stem(patient_id=patient_id, series_dir=root)
     existing_mask = _resolve_existing_mask(segm_out, stem)
     # Forced model / fine-tuned ckpt must recompute (ignore stale cache + mask).
-    force_override = bool(force_model_id or force_seg_ckpt)
-    if force_override and existing_mask is not None:
+    # Organ-cut volumes also skip cache keyed on the full FOV.
+    force_override = bool(force_model_id or force_seg_ckpt or organ_cut or volume is not None)
+    if force_override and existing_mask is not None and (force_model_id or force_seg_ckpt):
         try:
             existing_mask.unlink()
         except OSError:
@@ -61,6 +69,7 @@ def extract_series_features(
                 and cached.get("features")
                 and int(cached.get("version", 0)) >= _CACHE_VERSION
                 and str(cached.get("disease_key") or "") == dkey
+                and str(cached.get("organ_cut_key") or "cut0") == cut_key
             ):
                 return {
                     "features": {k: float(v) for k, v in cached["features"].items()},
@@ -83,12 +92,15 @@ def extract_series_features(
                     if existing_mask
                     else "",
                     "segm_status": "success",
+                    "organ_cut": bool(cached.get("organ_cut")),
                 }
         except Exception:
             pass
-    from agentic_radiogen.imaging.dicom_io import load_dicom_series_with_spacing
+    preloaded = volume is not None
+    if not preloaded:
+        from agentic_radiogen.imaging.dicom_io import load_dicom_series_with_spacing
 
-    volume, spacing_zyx = load_dicom_series_with_spacing(root)
+        volume, spacing_zyx = load_dicom_series_with_spacing(root)
     features, summary = extract_radiomics_from_volume(
         volume,
         disease=disease,
@@ -106,6 +118,21 @@ def extract_series_features(
     mask_saved = str(summary.get("mask_path") or "")
     if not mask_saved and existing_mask:
         mask_saved = str(existing_mask)
+    cut_image_path = ""
+    if organ_cut and volume is not None:
+        # Persist cropped CT so visualize_segmentation matches the cut mask.
+        try:
+            cut_path = segm_out / f"{stem}_cut.nii.gz"
+            cut_image_path = str(
+                save_volume_nifti(
+                    np.asarray(volume, dtype=np.float32),
+                    out_path=cut_path,
+                    spacing_zyx=spacing_zyx,
+                ).resolve()
+            )
+        except Exception as exc:
+            logger.warning("Failed to store organ-cut CT volume for %s: %s", stem, exc)
+            cut_image_path = ""
     payload = {
         "features": features,
         "volume_summary": summary,
@@ -121,8 +148,11 @@ def extract_series_features(
         "mask_path": mask_saved,
         "n_mask_voxels": summary.get("n_mask_voxels", ""),
         "segm_status": str(summary.get("segm_status") or "success"),
+        "organ_cut": bool(organ_cut),
+        "organ_cut_bbox": organ_cut_bbox or "",
+        "cut_image_path": cut_image_path,
     }
-    if use_cache:
+    if use_cache and not organ_cut and not preloaded:
         try:
             cache_path.write_text(
                 json.dumps(
@@ -131,6 +161,8 @@ def extract_series_features(
                         "disease_key": dkey,
                         "disease": disease,
                         "modality": modality,
+                        "organ_cut_key": cut_key,
+                        "organ_cut": False,
                         "segmentation_backend": summary.get("segmentation_backend_name"),
                         "segmentation_model_id": summary.get("segmentation_model_id"),
                         "models_attempted": summary.get("models_attempted"),
@@ -186,6 +218,32 @@ def _segm_stem(*, patient_id: str | None, series_dir: Path) -> str:
     if patient_id and str(patient_id).strip():
         return re.sub(r"[^A-Za-z0-9._-]+", "_", str(patient_id).strip())
     return re.sub(r"[^A-Za-z0-9._-]+", "_", series_dir.name) or "series"
+
+
+def save_volume_nifti(
+    volume: np.ndarray,
+    *,
+    out_path: Path,
+    spacing_zyx: tuple[float, float, float] | None = None,
+) -> Path:
+    """Write a float CT/MRI volume as NIfTI (``*.npy`` fallback)."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    vol = np.asarray(volume, dtype=np.float32)
+    try:
+        from agentic_radiogen.imaging.segment import _nifti_from_volume_zyx
+        import nibabel as nib
+
+        img, _ = _nifti_from_volume_zyx(
+            vol,
+            spacing_zyx=spacing_zyx or (1.0, 1.0, 1.0),
+        )
+        nib.save(img, str(out_path))
+        return out_path
+    except Exception:
+        npy_path = Path(str(out_path).removesuffix(".nii.gz") + ".npy")
+        np.save(str(npy_path), vol)
+        return npy_path
 
 
 def save_segmentation_mask(

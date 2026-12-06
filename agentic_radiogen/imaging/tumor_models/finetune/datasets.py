@@ -27,6 +27,16 @@ pairs under ``<root>/_finetune_cache/``.
 
 ``--dataset nsclc`` auto-detects NSCLC-Radiogenomics (TCIA) CT + DICOM-SEG and
 caches NIfTI under ``<root>/_finetune_cache/``.
+
+``--dataset nsclc-r`` / ``nsclc-radiomics``: NSCLC-Radiomics ``LUNG1-*`` CT +
+DICOM-SEG (tumor/GTV segments only).
+
+``--dataset lung-pet-ct-dx``: Lung-PET-CT-Dx CT only (PET ignored) + separate
+PASCAL VOC XML bounding-box annotations rasterized to weak masks.
+
+``--dataset all``: combine NSCLC-Radiogenomics + NSCLC-Radiomics +
+Lung-PET-CT-Dx under ``--data-path`` (typically the parent LungCancer folder).
+**Excludes LIDC-IDRI.**
 """
 
 from __future__ import annotations
@@ -41,9 +51,17 @@ from agentic_radiogen.imaging.tumor_models.finetune.lidc_idri import (
     looks_like_lidc_root,
     resolve_data_path,
 )
+from agentic_radiogen.imaging.tumor_models.finetune.lung_pet_ct_dx import (
+    discover_lung_pet_ct_dx_cases,
+    looks_like_lung_pet_ct_dx_root,
+)
 from agentic_radiogen.imaging.tumor_models.finetune.nsclc_radiogenomics import (
     discover_nsclc_cases,
     looks_like_nsclc_root,
+)
+from agentic_radiogen.imaging.tumor_models.finetune.nsclc_radiomics import (
+    discover_nsclc_radiomics_cases,
+    looks_like_nsclc_radiomics_root,
 )
 from agentic_radiogen.util.progress import log
 
@@ -84,6 +102,21 @@ def list_datasets() -> dict[str, str]:
             "<root>/_finetune_cache/."
         ),
         "nsclc-radiogenomics": "Alias for nsclc.",
+        "nsclc-r": (
+            "NSCLC-Radiomics (TCIA): LUNG1-* CT + DICOM-SEG; keeps Neoplasm/GTV "
+            "segments only (organs dropped). Caches NIfTI to "
+            "<root>/_finetune_cache/."
+        ),
+        "nsclc-radiomics": "Alias for nsclc-r.",
+        "lung-pet-ct-dx": (
+            "Lung-PET-CT-Dx (TCIA): CT only (PET ignored) + separate PASCAL VOC "
+            "XML bounding boxes rasterized to weak masks. Place Annotation*/ "
+            "next to the DICOM root if not already present."
+        ),
+        "all": (
+            "Combine NSCLC-Radiogenomics + NSCLC-Radiomics + Lung-PET-CT-Dx "
+            "under --data-path (parent folder OK). Excludes LIDC-IDRI nodule cases."
+        ),
         "generic": "Generic image/label NIfTI pairs.",
         "nnunet": "nnU-Net raw layout (imagesTr/ + labelsTr/).",
     }
@@ -109,6 +142,16 @@ def discover_cases(
 
     shared_cache = cache_dir or (root / "_finetune_cache")
     max_cases = _max_cases_env()
+
+    # Combined tumor datasets (explicitly excludes LIDC-IDRI).
+    if name == "all":
+        return _discover_all_except_lidc(
+            root,
+            search_roots=search_roots,
+            shared_cache=shared_cache,
+            max_cases=max_cases,
+            verbose=verbose,
+        )
 
     # Prefer LIDC DICOM+XML when the tree matches (or dataset explicitly asks).
     want_lidc = name in {"ntcia", "lidc", "lidc-idri", "lidcidri"} or any(
@@ -149,6 +192,16 @@ def discover_cases(
         "nsclcradiogenomics",
         "ntcia",
     } or any(looks_like_nsclc_root(base) for base in search_roots)
+    # Do not auto-trigger radiogenomics when the user asked for radiomics / PET-CT-Dx.
+    if name in {
+        "nsclc-r",
+        "nsclc-radiomics",
+        "nsclcradiomics",
+        "lung-pet-ct-dx",
+        "lungpetctdx",
+        "all",
+    }:
+        want_nsclc = False
     if want_nsclc and not cases:
         nsclc_bases = [b for b in search_roots if looks_like_nsclc_root(b)]
         if not nsclc_bases and looks_like_nsclc_root(root):
@@ -178,6 +231,94 @@ def discover_cases(
                 seen.add(case.case_id)
                 cases.append(case)
 
+    # NSCLC-Radiomics: LUNG1-* CT + multi-organ DICOM-SEG (tumor/GTV only).
+    want_nsclc_r = name in {
+        "nsclc-r",
+        "nsclc-radiomics",
+        "nsclcradiomics",
+    } or any(looks_like_nsclc_radiomics_root(base) for base in search_roots)
+    if name in {
+        "nsclc",
+        "nsclc-radiogenomics",
+        "lung-pet-ct-dx",
+        "lungpetctdx",
+        "all",
+    }:
+        want_nsclc_r = name in {"nsclc-r", "nsclc-radiomics", "nsclcradiomics"}
+    if want_nsclc_r and not cases:
+        bases = [b for b in search_roots if looks_like_nsclc_radiomics_root(b)]
+        if not bases and looks_like_nsclc_radiomics_root(root):
+            bases = [root]
+        for base in bases:
+            for case in discover_nsclc_radiomics_cases(
+                base,
+                cache_dir=shared_cache,
+                max_cases=max_cases,
+                verbose=verbose,
+            ):
+                if case.case_id in seen:
+                    continue
+                seen.add(case.case_id)
+                cases.append(case)
+        if not cases:
+            cached = _from_nifti_cache(shared_cache, patient_re=_PATIENT_RE_NSCLC_R)
+            if cached and verbose:
+                log(
+                    f"[finetune] NSCLC-Radiomics CT/SEG pairing yielded 0 cases; "
+                    f"reusing {len(cached)} NIfTI pair(s) from {shared_cache}",
+                    enabled=True,
+                )
+            for case in cached:
+                if case.case_id in seen:
+                    continue
+                seen.add(case.case_id)
+                cases.append(case)
+
+    # Lung-PET-CT-Dx: CT only + VOC XML boxes (PET ignored).
+    want_lung_dx = name in {
+        "lung-pet-ct-dx",
+        "lungpetctdx",
+        "lung-pet-ct",
+    } or any(looks_like_lung_pet_ct_dx_root(base) for base in search_roots)
+    if name in {
+        "nsclc",
+        "nsclc-r",
+        "nsclc-radiomics",
+        "nsclc-radiogenomics",
+        "lidc",
+        "ntcia",
+        "all",
+    }:
+        want_lung_dx = name in {"lung-pet-ct-dx", "lungpetctdx", "lung-pet-ct"}
+    if want_lung_dx and not cases:
+        bases = [b for b in search_roots if looks_like_lung_pet_ct_dx_root(b)]
+        if not bases and looks_like_lung_pet_ct_dx_root(root):
+            bases = [root]
+        for base in bases:
+            for case in discover_lung_pet_ct_dx_cases(
+                base,
+                cache_dir=shared_cache,
+                max_cases=max_cases,
+                verbose=verbose,
+            ):
+                if case.case_id in seen:
+                    continue
+                seen.add(case.case_id)
+                cases.append(case)
+        if not cases:
+            cached = _from_nifti_cache(shared_cache, patient_re=_PATIENT_RE_LUNG_DX)
+            if cached and verbose:
+                log(
+                    f"[finetune] Lung-PET-CT-Dx CT/XML pairing yielded 0 cases; "
+                    f"reusing {len(cached)} NIfTI pair(s) from {shared_cache}",
+                    enabled=True,
+                )
+            for case in cached:
+                if case.case_id in seen:
+                    continue
+                seen.add(case.case_id)
+                cases.append(case)
+
     if not cases:
         for base in search_roots:
             if base.name.lower() == "_finetune_cache":
@@ -194,7 +335,8 @@ def discover_cases(
         raise FileNotFoundError(
             f"No image/label pairs found under {root} for dataset='{name}'. "
             "Supported: imagesTr/labelsTr, images/labels, <case>/{image,label}.nii.gz, "
-            "LIDC-IDRI DICOM+XML, or NSCLC-Radiogenomics DICOM CT+SEG."
+            "LIDC-IDRI DICOM+XML, NSCLC-Radiogenomics CT+SEG, "
+            "NSCLC-Radiomics (nsclc-r) CT+SEG, or Lung-PET-CT-Dx CT+XML boxes."
         )
     log(
         f"[finetune] Discovered {len(cases)} labeled cases "
@@ -205,17 +347,155 @@ def discover_cases(
 
 
 def _max_cases_env() -> int | None:
-    raw = (os.environ.get("AGENTIC_RADIOGEN_LIDC_MAX_CASES") or "").strip()
-    if not raw:
-        return None
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return None
+    for key in (
+        "AGENTIC_RADIOGEN_LIDC_MAX_CASES",
+        "AGENTIC_RADIOGEN_NSCLC_MAX_CASES",
+    ):
+        raw = (os.environ.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            continue
+    return None
+
+
+def _discover_all_except_lidc(
+    root: Path,
+    *,
+    search_roots: list[Path],
+    shared_cache: Path,
+    max_cases: int | None,
+    verbose: bool,
+) -> list[CasePair]:
+    """Merge NSCLC + NSCLC-Radiomics + Lung-PET-CT-Dx; never include LIDC."""
+    cases: list[CasePair] = []
+    seen: set[str] = set()
+    counts: dict[str, int] = {
+        "nsclc": 0,
+        "nsclc-r": 0,
+        "lung-pet-ct-dx": 0,
+    }
+
+    def _cache_for(base: Path) -> Path:
+        # Prefer each collection's own conversion cache when present / writable.
+        return shared_cache if shared_cache != (root / "_finetune_cache") else (
+            base / "_finetune_cache"
+        )
+
+    def _extend(label: str, new_cases: list[CasePair]) -> None:
+        n = 0
+        for case in new_cases:
+            if case.case_id in seen:
+                continue
+            seen.add(case.case_id)
+            cases.append(case)
+            n += 1
+        counts[label] = counts.get(label, 0) + n
+
+    # --- NSCLC-Radiogenomics (R01/AMC + DICOM-SEG) ---
+    nsclc_bases = [b for b in search_roots if looks_like_nsclc_root(b)]
+    if not nsclc_bases and looks_like_nsclc_root(root):
+        nsclc_bases = [root]
+    for base in nsclc_bases:
+        _extend(
+            "nsclc",
+            discover_nsclc_cases(
+                base,
+                cache_dir=_cache_for(base),
+                max_cases=max_cases,
+                verbose=verbose,
+            ),
+        )
+    if counts["nsclc"] == 0:
+        _extend(
+            "nsclc",
+            _from_nifti_cache(shared_cache, patient_re=_PATIENT_RE_NSCLC),
+        )
+        for base in nsclc_bases:
+            _extend(
+                "nsclc",
+                _from_nifti_cache(_cache_for(base), patient_re=_PATIENT_RE_NSCLC),
+            )
+
+    # --- NSCLC-Radiomics (LUNG1-* + tumor/GTV SEG) ---
+    nsclc_r_bases = [b for b in search_roots if looks_like_nsclc_radiomics_root(b)]
+    if not nsclc_r_bases and looks_like_nsclc_radiomics_root(root):
+        nsclc_r_bases = [root]
+    for base in nsclc_r_bases:
+        _extend(
+            "nsclc-r",
+            discover_nsclc_radiomics_cases(
+                base,
+                cache_dir=_cache_for(base),
+                max_cases=max_cases,
+                verbose=verbose,
+            ),
+        )
+    if counts["nsclc-r"] == 0:
+        _extend(
+            "nsclc-r",
+            _from_nifti_cache(shared_cache, patient_re=_PATIENT_RE_NSCLC_R),
+        )
+        for base in nsclc_r_bases:
+            _extend(
+                "nsclc-r",
+                _from_nifti_cache(_cache_for(base), patient_re=_PATIENT_RE_NSCLC_R),
+            )
+
+    # --- Lung-PET-CT-Dx (CT + XML boxes; PET ignored) ---
+    lung_bases = [b for b in search_roots if looks_like_lung_pet_ct_dx_root(b)]
+    if not lung_bases and looks_like_lung_pet_ct_dx_root(root):
+        lung_bases = [root]
+    for base in lung_bases:
+        try:
+            _extend(
+                "lung-pet-ct-dx",
+                discover_lung_pet_ct_dx_cases(
+                    base,
+                    cache_dir=_cache_for(base),
+                    max_cases=max_cases,
+                    verbose=verbose,
+                ),
+            )
+        except FileNotFoundError as exc:
+            log(
+                f"[finetune:all] Lung-PET-CT-Dx skipped under {base}: {exc}",
+                enabled=verbose,
+            )
+    if counts["lung-pet-ct-dx"] == 0:
+        _extend(
+            "lung-pet-ct-dx",
+            _from_nifti_cache(shared_cache, patient_re=_PATIENT_RE_LUNG_DX),
+        )
+        for base in lung_bases:
+            _extend(
+                "lung-pet-ct-dx",
+                _from_nifti_cache(_cache_for(base), patient_re=_PATIENT_RE_LUNG_DX),
+            )
+
+    cases.sort(key=lambda c: c.case_id)
+    if not cases:
+        raise FileNotFoundError(
+            f"No labeled cases for dataset='all' under {root}. "
+            "Expected NSCLC-Radiogenomics and/or NSCLC-Radiomics and/or "
+            "Lung-PET-CT-Dx (LIDC-IDRI is excluded). "
+            "For Lung-PET-CT-Dx, place TCIA Annotation Box XML files under "
+            "Annotation/ next to the DICOM tree."
+        )
+    log(
+        f"[finetune:all] Combined {len(cases)} cases "
+        f"(nsclc={counts['nsclc']}, nsclc-r={counts['nsclc-r']}, "
+        f"lung-pet-ct-dx={counts['lung-pet-ct-dx']}; LIDC excluded) root={root}",
+        enabled=verbose,
+    )
+    return cases
 
 
 def _search_roots(dataset: str, root: Path) -> list[Path]:
     roots = [root]
+    want_all = dataset == "all"
     # Parent pointing at LIDC-IDRI/ with lidc_idri/ child.
     for child in sorted(root.iterdir()) if root.is_dir() else []:
         if not child.is_dir():
@@ -225,26 +505,44 @@ def _search_roots(dataset: str, root: Path) -> list[Path]:
         # nested ``_finetune_cache/_finetune_cache`` and 100% false skips).
         if low == "_finetune_cache" or child.name.lower() == "_finetune_cache":
             continue
-        if low in {"lidc_idri", "lidc-idri", "lidcidri"} or looks_like_lidc_root(child):
+        # ``all`` never pulls LIDC nodule trees.
+        if not want_all and (
+            low in {"lidc_idri", "lidc-idri", "lidcidri"} or looks_like_lidc_root(child)
+        ):
             roots.append(child)
         if dataset in {
             "ntcia",
             "nsclc",
             "nsclc-radiogenomics",
             "nsclc-radiogenomic",
-            "nsclc-radiomics",
+            "all",
         }:
             if (
-                low.startswith("nsclc")
+                (low.startswith("nsclc") and "radiomics" not in low)
                 or "radiogenomic" in low
-                or "radiomics" in low
                 or looks_like_nsclc_root(child)
             ):
+                roots.append(child)
+        if dataset in {"nsclc-r", "nsclc-radiomics", "nsclcradiomics", "all"}:
+            if (
+                "radiomics" in low
+                or looks_like_nsclc_radiomics_root(child)
+                or low in {"nsclc_radiomics", "nsclc-radiomics"}
+            ):
+                roots.append(child)
+        if dataset in {"lung-pet-ct-dx", "lungpetctdx", "lung-pet-ct", "all"}:
+            if looks_like_lung_pet_ct_dx_root(child) or (
+                "lung" in low and "pet" in low and "ct" in low
+            ):
+                roots.append(child)
+            if "annot" in low:
                 roots.append(child)
         # NBIA collection folder may contain spaces: "NSCLC Radiogenomics".
         if " " in child.name:
             spaced = child.name.lower().replace(" ", "_").replace("-", "_")
             if "nsclc" in spaced and "radiogenomic" in spaced:
+                roots.append(child)
+            if "nsclc" in spaced and "radiomics" in spaced:
                 roots.append(child)
     out: list[Path] = []
     seen: set[str] = set()
@@ -336,8 +634,11 @@ def _from_case_folders(root: Path) -> list[CasePair]:
             "_finetune_cache",
         }:
             continue
-        if _PATIENT_RE_LIDC.match(case_dir.name) or _PATIENT_RE_NSCLC.match(
-            case_dir.name
+        if (
+            _PATIENT_RE_LIDC.match(case_dir.name)
+            or _PATIENT_RE_NSCLC.match(case_dir.name)
+            or _PATIENT_RE_NSCLC_R.match(case_dir.name)
+            or _PATIENT_RE_LUNG_DX.match(case_dir.name)
         ):
             # Raw DICOM patients without conversion are not NIfTI case folders.
             continue
@@ -364,6 +665,8 @@ def _from_case_folders(root: Path) -> list[CasePair]:
 _PATIENT_RE_SKIP = re.compile(r"^LIDC-IDRI-\d+$", re.IGNORECASE)
 _PATIENT_RE_LIDC = _PATIENT_RE_SKIP
 _PATIENT_RE_NSCLC = re.compile(r"^(R01|AMC)-[0-9A-Za-z]+$", re.IGNORECASE)
+_PATIENT_RE_NSCLC_R = re.compile(r"^LUNG1-\d+$", re.IGNORECASE)
+_PATIENT_RE_LUNG_DX = re.compile(r"^Lung_Dx-[ABEG]\d+$", re.IGNORECASE)
 
 
 def _from_lidc_nifti_cache(cache: Path) -> list[CasePair]:

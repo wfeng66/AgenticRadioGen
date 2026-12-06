@@ -99,11 +99,14 @@ class LiveCatalog:
         preferred_keywords: list[str] | None = None,
         matcher_backend: str | None = None,
         organ_fraction: float | None = None,
+        cut_ratio: float | None = None,
     ) -> None:
         self.last_intermediate["max_genes"] = max_genes
         self.last_intermediate["min_altered"] = int(min_altered)
         if organ_fraction is not None:
             self.last_intermediate["organ_fraction"] = float(organ_fraction)
+        if cut_ratio is not None:
+            self.last_intermediate["cut_ratio"] = float(cut_ratio)
         if disease_query:
             self.last_intermediate["disease_query"] = disease_query
             self.last_question_text = str(disease_query)
@@ -707,6 +710,7 @@ class LiveCatalog:
         *,
         target_count: int | None = None,
         organ_fraction: float | None = None,
+        cut_ratio: float | None = None,
     ) -> list[CatalogRecord]:
         self.fetch_count += 1
         self.last_imaging_notes = []
@@ -723,6 +727,10 @@ class LiveCatalog:
             else len(patient_ids)
         )
         from agentic_radiogen.imaging.chest_qc import DEFAULT_ORGAN_FRACTION
+        from agentic_radiogen.imaging.organ_cut import (
+            DEFAULT_CUT_MARGIN_PX,
+            DEFAULT_CUT_RATIO,
+        )
 
         org_frac = (
             float(organ_fraction)
@@ -730,6 +738,11 @@ class LiveCatalog:
             else float(
                 self.last_intermediate.get("organ_fraction", DEFAULT_ORGAN_FRACTION)
             )
+        )
+        cut_thr = (
+            float(cut_ratio)
+            if cut_ratio is not None
+            else float(self.last_intermediate.get("cut_ratio", DEFAULT_CUT_RATIO))
         )
         genes = list(next(iter(self._record_cache.values())).mutations)
         discover = not genes
@@ -782,7 +795,9 @@ class LiveCatalog:
         log(
             f"[fetch] --organ-fraction={org_frac:g}: score candidates, keep "
             f"highest air-frac series (ImageCount tie-break only), else "
-            f"replace patient; target={goal}",
+            f"replace patient; --cut-ratio={cut_thr:g} crops to disease organ "
+            f"(+{DEFAULT_CUT_MARGIN_PX}px) when frac is low or series is not disease-site labeled; "
+            f"target={goal}",
             enabled=verbose,
         )
 
@@ -946,10 +961,18 @@ class LiveCatalog:
 
                     series_dir: Path | None = None
                     last_organ_reason = ""
+                    selected_air_frac: float | None = None
+                    organ_gate_result = None
                     from agentic_radiogen.imaging.chest_qc import (
                         AirFractionSeriesScore,
                         rank_series_by_air_fraction,
                         series_meets_organ_fraction,
+                    )
+                    from agentic_radiogen.imaging.organ_cut import (
+                        DEFAULT_CUT_MARGIN_PX,
+                        crop_volume_to_organ,
+                        series_labeled_as_disease_site,
+                        should_cut_to_organ,
                     )
 
                     try_uids = list(candidate_uids)
@@ -1075,14 +1098,18 @@ class LiveCatalog:
                         scored_row = scored_by_uid.get(uid)
                         if scored_row is not None and scored_row.series_dir:
                             series_dir = Path(scored_row.series_dir)
+                            selected_air_frac = float(scored_row.air_frac)
                         else:
                             series_dir = self.tcia.download_series(uid)
+                            selected_air_frac = None
                         local_path = str(series_dir)
                         chosen_series_uid = uid
                         meta_txt = _meta_line(uid)
                         if organs and self.extract_radiomics:
                             gate = verify_expected_organ(
-                                series_dir, organ_keywords=organs
+                                series_dir,
+                                organ_keywords=organs,
+                                keep_arrays=True,
                             )
                             if not gate.ok:
                                 last_organ_reason = gate.reason
@@ -1112,7 +1139,9 @@ class LiveCatalog:
                                     enabled=verbose,
                                 )
                                 series_dir = None
+                                organ_gate_result = None
                                 continue
+                            organ_gate_result = gate
                             log(
                                 f"[fetch] {pid}: organ gate PASS "
                                 f"({gate.reason}) uid=…{uid[-12:]}",
@@ -1147,6 +1176,101 @@ class LiveCatalog:
                             or str(self.last_intermediate.get("force_seg_ckpt") or "")
                             or None
                         )
+                        meta_row = meta_by_uid.get(chosen_series_uid) or {}
+                        site_labeled = series_labeled_as_disease_site(
+                            str(meta_row.get("desc") or ""),
+                            str(meta_row.get("body") or ""),
+                            str(meta_row.get("protocol") or ""),
+                            str(meta_row.get("study") or ""),
+                            str(rec.clinical.get("_tcia_series_description") or ""),
+                            str(rec.clinical.get("_tcia_body_part") or ""),
+                            organ_keywords=organs,
+                        )
+                        # Fast air-fraction (chest QC) + TotalSegmentator organ
+                        # voxel fraction as a double-check (wide FOV can keep
+                        # air-fraction high while true organ coverage is low).
+                        organ_seg_frac = (
+                            float(organ_gate_result.organ_fraction)
+                            if organ_gate_result is not None
+                            else None
+                        )
+                        cut_decision = should_cut_to_organ(
+                            air_fraction=selected_air_frac,
+                            organ_seg_fraction=organ_seg_frac,
+                            cut_ratio=cut_thr,
+                            disease_site_labeled=site_labeled,
+                            organ_keywords=organs,
+                        )
+                        if (
+                            organ_seg_frac is not None
+                            and selected_air_frac is not None
+                        ):
+                            log(
+                                f"[fetch] {pid}: cut-ratio check "
+                                f"air_fraction={selected_air_frac:.3f} "
+                                f"organ_seg_fraction={organ_seg_frac:.3f} "
+                                f"(cut_ratio={cut_thr:g})",
+                                enabled=verbose,
+                            )
+                        cut_volume = None
+                        cut_spacing = None
+                        cut_bbox_txt = ""
+                        if (
+                            cut_decision.should_cut
+                            and organ_gate_result is not None
+                            and organ_gate_result.mask is not None
+                            and organ_gate_result.volume is not None
+                        ):
+                            try:
+                                cropped = crop_volume_to_organ(
+                                    organ_gate_result.volume,
+                                    organ_gate_result.mask,
+                                    margin_px=DEFAULT_CUT_MARGIN_PX,
+                                )
+                                cut_volume = cropped.volume
+                                cut_spacing = organ_gate_result.spacing_zyx
+                                zsl, ysl, xsl = cropped.bbox
+                                cut_bbox_txt = (
+                                    f"z[{zsl.start}:{zsl.stop}],"
+                                    f"y[{ysl.start}:{ysl.stop}],"
+                                    f"x[{xsl.start}:{xsl.stop}]"
+                                )
+                                log(
+                                    f"[fetch] {pid}: --cut-ratio crop "
+                                    f"({cut_decision.reason}); "
+                                    f"shape {cropped.shape_before} → "
+                                    f"{cropped.shape_after} "
+                                    f"(margin={DEFAULT_CUT_MARGIN_PX}px, "
+                                    f"bbox={cut_bbox_txt})",
+                                    enabled=verbose,
+                                )
+                            except Exception as cut_exc:
+                                log(
+                                    f"[fetch] {pid}: --cut-ratio requested but "
+                                    f"crop failed ({cut_exc}); using full FOV",
+                                    enabled=verbose,
+                                )
+                                cut_volume = None
+                        elif cut_decision.should_cut and not organs:
+                            log(
+                                f"[fetch] {pid}: --cut-ratio would cut "
+                                f"({cut_decision.reason}) but no organ keywords",
+                                enabled=verbose,
+                            )
+                        elif cut_decision.should_cut:
+                            log(
+                                f"[fetch] {pid}: --cut-ratio would cut "
+                                f"({cut_decision.reason}) but organ mask "
+                                "unavailable; using full FOV",
+                                enabled=verbose,
+                            )
+                        else:
+                            log(
+                                f"[fetch] {pid}: --cut-ratio skip "
+                                f"({cut_decision.reason})",
+                                enabled=verbose,
+                            )
+
                         extracted = extract_series_features(
                             series_dir,
                             disease=seg_disease,
@@ -1160,6 +1284,10 @@ class LiveCatalog:
                             patient_id=pid,
                             force_model_id=force_model,
                             force_seg_ckpt=force_ckpt,
+                            volume=cut_volume,
+                            spacing_zyx=cut_spacing,
+                            organ_cut=cut_volume is not None,
+                            organ_cut_bbox=cut_bbox_txt or None,
                         )
                         radiomic_features = {
                             k: float(v)
@@ -1179,11 +1307,17 @@ class LiveCatalog:
                             or "?"
                         )
                         status = str(extracted.get("segm_status") or "success")
+                        if cut_volume is not None:
+                            status = f"{status}; organ_cut={cut_bbox_txt}"
                         n_vox = extracted.get("n_mask_voxels", "")
+                        # Prefer persisted organ-cut CT so viz matches mask shape.
+                        viz_image = str(extracted.get("cut_image_path") or "").strip()
+                        if not viz_image:
+                            viz_image = str(Path(series_dir).resolve())
                         self.last_segmentation_log.append(
                             {
                                 "patient_id": pid,
-                                "image_path": str(Path(series_dir).resolve()),
+                                "image_path": viz_image,
                                 "diagnosis": diagnosis,
                                 "segmentation_model": str(model_id),
                                 "models_attempted": str(
@@ -1194,11 +1328,21 @@ class LiveCatalog:
                                 "status": status,
                             }
                         )
+                        cut_note = (
+                            f", organ_cut={cut_bbox_txt}"
+                            if cut_volume is not None
+                            else ""
+                        )
                         self.last_imaging_notes.append(
                             f"{pid}: radiomics ok ({cache_note}, seg={seg}, "
-                            f"model={model_id}, disease={seg_disease}, "
-                            f"{Path(series_dir).name})"
+                            f"model={model_id}, disease={seg_disease}"
+                            f"{cut_note}, {Path(series_dir).name})"
                         )
+                        # Drop retained organ arrays after radiomics.
+                        if organ_gate_result is not None:
+                            organ_gate_result.mask = None
+                            organ_gate_result.volume = None
+                        cut_volume = None
                         ok += 1
                     else:
                         self.last_imaging_notes.append(
@@ -1278,6 +1422,7 @@ class LiveCatalog:
             "imaging_skipped": skipped,
             "organ_fraction": org_frac,
             "organ_fraction_dropped": content_dropped,
+            "cut_ratio": cut_thr,
             "segmentation_log_path": segm_log_path,
             "segmentation_log_n": len(self.last_segmentation_log),
         }
@@ -1285,7 +1430,8 @@ class LiveCatalog:
             f"[fetch] Done: accepted={len(fetched)}/{goal}, radiomics_ok={ok}, "
             f"failed={failed}, skipped={skipped}, "
             f"organ_fraction_dropped={content_dropped} "
-            f"(candidates={len(patient_ids)}, organ_fraction={org_frac:g})",
+            f"(candidates={len(patient_ids)}, organ_fraction={org_frac:g}, "
+            f"cut_ratio={cut_thr:g})",
             enabled=verbose,
         )
         if segm_log_path:

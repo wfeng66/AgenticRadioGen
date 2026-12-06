@@ -301,6 +301,133 @@ def test_nsclc_in_list_datasets() -> None:
     ds = list_datasets()
     assert "nsclc" in ds
     assert "nsclc-radiogenomics" in ds
+    assert "nsclc-r" in ds
+    assert "nsclc-radiomics" in ds
+    assert "lung-pet-ct-dx" in ds
+    assert "all" in ds
+
+
+def test_dataset_all_combines_and_skips_lidc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune import datasets as ds
+    from agentic_radiogen.imaging.tumor_models.finetune.base import CasePair
+
+    root = tmp_path / "LungCancer"
+    (root / "LIDC-IDRI" / "LIDC-IDRI-0001").mkdir(parents=True)
+    (root / "nsclc" / "R01-001").mkdir(parents=True)
+    (root / "NSCLC-Radiomics" / "LUNG1-001").mkdir(parents=True)
+    (root / "Lung-PET-CT-Dx" / "Lung_Dx-A0012").mkdir(parents=True)
+
+    def _pair(cid: str) -> CasePair:
+        img = tmp_path / f"{cid}_image.nii.gz"
+        lab = tmp_path / f"{cid}_label.nii.gz"
+        img.write_bytes(b"x")
+        lab.write_bytes(b"y")
+        return CasePair(case_id=cid, image=img, label=lab)
+
+    monkeypatch.setattr(ds, "looks_like_lidc_root", lambda p: "LIDC" in p.name)
+    monkeypatch.setattr(ds, "looks_like_nsclc_root", lambda p: "nsclc" in p.name.lower() and "radiomics" not in p.name.lower())
+    monkeypatch.setattr(ds, "looks_like_nsclc_radiomics_root", lambda p: "Radiomics" in p.name or "radiomics" in p.name.lower())
+    monkeypatch.setattr(ds, "looks_like_lung_pet_ct_dx_root", lambda p: "PET" in p.name or "pet" in p.name.lower())
+    monkeypatch.setattr(
+        ds,
+        "discover_lidc_cases",
+        lambda *_a, **_k: [_pair("LIDC-IDRI-0001")],
+    )
+    monkeypatch.setattr(
+        ds,
+        "discover_nsclc_cases",
+        lambda *_a, **_k: [_pair("R01-001")],
+    )
+    monkeypatch.setattr(
+        ds,
+        "discover_nsclc_radiomics_cases",
+        lambda *_a, **_k: [_pair("LUNG1-001")],
+    )
+    monkeypatch.setattr(
+        ds,
+        "discover_lung_pet_ct_dx_cases",
+        lambda *_a, **_k: [_pair("Lung_Dx-A0012")],
+    )
+
+    cases = ds.discover_cases("all", root, verbose=False)
+    ids = {c.case_id for c in cases}
+    assert ids == {"R01-001", "LUNG1-001", "Lung_Dx-A0012"}
+    assert "LIDC-IDRI-0001" not in ids
+
+
+def test_looks_like_nsclc_radiomics_root(tmp_path: Path) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.nsclc_radiomics import (
+        looks_like_nsclc_radiomics_root,
+    )
+
+    root = tmp_path / "NSCLC-Radiomics"
+    (root / "LUNG1-001").mkdir(parents=True)
+    (root / "LUNG1-002").mkdir()
+    assert looks_like_nsclc_radiomics_root(root) is True
+    assert looks_like_nsclc_radiomics_root(tmp_path) is True
+    assert looks_like_nsclc_radiomics_root(tmp_path / "missing") is False
+
+
+def test_tumor_segment_numbers_filters_organs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    from agentic_radiogen.imaging.tumor_models.finetune import nsclc_radiogenomics as ns
+
+    class _Seg:
+        SegmentNumber = 2
+        SegmentLabel = "Neoplasm, Primary"
+        SegmentDescription = "GTV-1"
+
+    class _Lung:
+        SegmentNumber = 4
+        SegmentLabel = "Lung"
+        SegmentDescription = "Lung-Left"
+
+    class _DS:
+        SegmentSequence = [_Lung(), _Seg()]
+
+    fake = types.ModuleType("pydicom")
+    fake.dcmread = lambda *_a, **_k: _DS()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pydicom", fake)
+    keep = ns._tumor_segment_numbers(tmp_path / "fake.dcm")
+    assert keep == {2}
+
+
+def test_looks_like_lung_pet_ct_dx_root(tmp_path: Path) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.lung_pet_ct_dx import (
+        looks_like_lung_pet_ct_dx_root,
+    )
+
+    root = tmp_path / "Lung-PET-CT-Dx"
+    (root / "Lung_Dx-A0012").mkdir(parents=True)
+    (root / "Lung_Dx-B0001").mkdir()
+    assert looks_like_lung_pet_ct_dx_root(root) is True
+    assert looks_like_lung_pet_ct_dx_root(tmp_path) is True
+
+
+def test_parse_voc_boxes(tmp_path: Path) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.lung_pet_ct_dx import (
+        _parse_voc_boxes,
+    )
+
+    xml = tmp_path / "1.2.3.4.xml"
+    xml.write_text(
+        """<?xml version="1.0"?>
+        <annotation>
+          <object>
+            <name>A</name>
+            <bndbox><xmin>10</xmin><ymin>20</ymin><xmax>40</xmax><ymax>60</ymax></bndbox>
+          </object>
+        </annotation>
+        """,
+        encoding="utf-8",
+    )
+    assert _parse_voc_boxes(xml) == [(10, 20, 40, 60)]
 
 
 def test_lidc_requires_pydicom_upfront(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

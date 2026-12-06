@@ -67,6 +67,10 @@ def test_live_fetch_downloads_dicom_and_builds_radiomics(
         ),
     )
     monkeypatch.setattr(
+        "agentic_radiogen.data.live_catalog._wants_chest_ct",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
         "agentic_radiogen.data.live_catalog.extract_series_features",
         lambda series_dir, **k: {
             "features": {"original_firstorder_Mean": 42.0},
@@ -186,7 +190,17 @@ def test_live_fetch_downloads_dicom_and_builds_radiomics(
         extract_radiomics=True,
     )
     request = OrchestratorAgent().parse_and_plan(LUNG_QUESTION)
-    request = request.model_copy(update={"max_patients": 2})
+    request = request.model_copy(
+        update={
+            "max_patients": 2,
+            "genes": ["EGFR"],
+            "filters": {
+                **dict(request.filters or {}),
+                "discover_genes": False,
+                "gene_source": "explicit",
+            },
+        }
+    )
     matcher = DataMatcherAgent(catalog, gate=FlagGate(True))
     images, omics = matcher.fetch(request)
     assert len(images.patient_ids) == 2

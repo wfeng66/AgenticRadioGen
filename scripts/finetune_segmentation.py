@@ -24,6 +24,13 @@ Dataset layouts under ``--data-path``
 - NSCLC-Radiogenomics (``--dataset nsclc``): ``R01-*/<study>/<series>/*.dcm``
   with DICOM-SEG tumor masks. Point at the Version-4 root or the nested
   ``NSCLC Radiogenomics`` folder. NIfTI cache: ``<root>/_finetune_cache/``.
+- NSCLC-Radiomics (``--dataset nsclc-r``): ``LUNG1-*/<study>/<series>/*.dcm``
+  with DICOM-SEG; only Neoplasm/GTV segments are kept.
+- Lung-PET-CT-Dx (``--dataset lung-pet-ct-dx``): ``Lung_Dx-*/...`` CT only
+  (PET ignored) + separate TCIA PASCAL VOC XML Annotation Box Files.
+- Combined (``--dataset all``): NSCLC-Radiogenomics + NSCLC-Radiomics +
+  Lung-PET-CT-Dx under a parent ``--data-path`` (e.g. ``.../LungCancer``).
+  **Excludes LIDC-IDRI.**
 - ``imagesTr/`` + ``labelsTr/`` (nnU-Net raw)
 - ``images/`` + ``labels/`` (matched stems)
 - ``<case_id>/{image,label}.nii.gz`` (per-case folders)

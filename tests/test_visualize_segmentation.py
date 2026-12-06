@@ -14,6 +14,22 @@ from scripts.visualize_segmentation import (
 from agentic_radiogen.data.tcia_client import TciaSeries
 
 
+def test_apply_organ_cut_crops_volume_to_mask_shape() -> None:
+    volume = np.zeros((267, 512, 512), dtype=np.float32)
+    volume[0:164, 141:399, 85:416] = 1.0
+    pet = np.zeros_like(volume)
+    pet[0:164, 141:399, 85:416] = 2.0
+    cropped, pet_c, note = visualize_segmentation._apply_organ_cut_to_match_mask(
+        volume,
+        (164, 258, 331),
+        status="success; organ_cut=z[0:164],y[141:399],x[85:416]",
+        pet_volume=pet,
+    )
+    assert cropped.shape == (164, 258, 331)
+    assert pet_c is not None and pet_c.shape == (164, 258, 331)
+    assert "applied organ-cut crop" in note
+
+
 def test_row_from_log_prefers_success_mask_over_discard_rows(tmp_path):
     log = tmp_path / "segmentation_log.csv"
     log.write_text(
@@ -93,6 +109,7 @@ def test_mpr_visualization_writes_eight_view_figure(tmp_path, monkeypatch):
         "_load_volume_and_spacing",
         lambda _: (volume, (5.0, 0.8, 0.6)),
     )
+    monkeypatch.setattr(visualize_segmentation, "_load_mask_array", lambda *_: mask)
     monkeypatch.setattr(visualize_segmentation, "_load_mask", lambda *_: mask)
     original_subplots = plt.subplots
     captured_axes_layouts = []
@@ -139,6 +156,7 @@ def test_pet_volume_is_overlaid_on_ct_mpr_views(tmp_path, monkeypatch):
         "_load_volume_and_spacing",
         lambda _: (volume, (5.0, 0.8, 0.6)),
     )
+    monkeypatch.setattr(visualize_segmentation, "_load_mask_array", lambda *_: mask)
     monkeypatch.setattr(visualize_segmentation, "_load_mask", lambda *_: mask)
     monkeypatch.setattr(
         visualize_segmentation,

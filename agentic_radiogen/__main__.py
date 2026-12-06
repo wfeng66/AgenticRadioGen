@@ -421,6 +421,7 @@ def _run_matcher(
     max_genes: int | None = None,
     min_altered: int = 4,
     organ_fraction: float = 0.3,
+    cut_ratio: float = 0.35,
     store_segm: bool = False,
     use_llm: bool | None = None,
     llm_provider: str | None = None,
@@ -454,6 +455,7 @@ def _run_matcher(
             "max_genes": max_genes,
             "min_altered": min_altered,
             "organ_fraction": float(organ_fraction),
+            "cut_ratio": float(cut_ratio),
             "patient_ids": list(patient_ids or []),
             "force_seg_model": force_seg_model,
             "force_seg_ckpt": force_seg_ckpt,
@@ -519,6 +521,7 @@ def run_stage1(
     max_genes: int | None = None,
     min_altered: int = 4,
     organ_fraction: float = 0.3,
+    cut_ratio: float = 0.35,
     store_segm: bool = False,
     use_llm: bool | None = None,
     llm_provider: str | None = None,
@@ -545,6 +548,7 @@ def run_stage1(
         max_genes=max_genes,
         min_altered=min_altered,
         organ_fraction=organ_fraction,
+        cut_ratio=cut_ratio,
         store_segm=store_segm,
         use_llm=use_llm,
         llm_provider=llm_provider,
@@ -571,6 +575,7 @@ def run_stage2(
     max_genes: int | None = None,
     min_altered: int = 4,
     organ_fraction: float = 0.3,
+    cut_ratio: float = 0.35,
     store_segm: bool = False,
     use_llm: bool | None = None,
     llm_provider: str | None = None,
@@ -597,6 +602,7 @@ def run_stage2(
         max_genes=max_genes,
         min_altered=min_altered,
         organ_fraction=organ_fraction,
+        cut_ratio=cut_ratio,
         store_segm=store_segm,
         use_llm=use_llm,
         llm_provider=llm_provider,
@@ -648,6 +654,7 @@ def run_stage3(
     max_genes: int | None = None,
     min_altered: int = 4,
     organ_fraction: float = 0.3,
+    cut_ratio: float = 0.35,
     store_segm: bool = False,
     use_llm: bool | None = None,
     llm_provider: str | None = None,
@@ -673,6 +680,7 @@ def run_stage3(
         max_genes=max_genes,
         min_altered=min_altered,
         organ_fraction=organ_fraction,
+        cut_ratio=cut_ratio,
         store_segm=store_segm,
         use_llm=use_llm,
         llm_provider=llm_provider,
@@ -746,6 +754,7 @@ def run_stage4(
     max_genes: int | None = None,
     min_altered: int = 4,
     organ_fraction: float = 0.3,
+    cut_ratio: float = 0.35,
     max_papers: int | None = None,
     store_segm: bool = False,
     use_llm: bool | None = None,
@@ -802,6 +811,7 @@ def run_stage4(
         max_iterations=max_iterations,
         max_patients=max_patients,
         organ_fraction=organ_fraction,
+        cut_ratio=cut_ratio,
         max_genes=max_genes,
         min_altered=min_altered,
         max_papers=max_papers,
@@ -1017,6 +1027,16 @@ def main() -> None:
         "(ImageCount is only a tie-break / too-thin fallback). If none qualify, "
         "replace the patient. Default: 0.3.",
     )
+    parser.add_argument(
+        "--cut-ratio",
+        type=float,
+        default=0.35,
+        help="If air-fraction or TotalSegmentator organ-voxel fraction is below this "
+        "threshold, or the series is not a focused disease-site organ CT (e.g. chest "
+        "for lung; wide-FOV skull-to-thigh overrides BodyPart=LUNG), crop around the "
+        "disease organ (TotalSegmentator) with a 10-pixel margin before tumor "
+        "segmentation. Default: 0.35.",
+    )
     parser.add_argument("--max-iterations", type=int, default=3)
     parser.add_argument(
         "--max-papers",
@@ -1076,6 +1096,7 @@ def main() -> None:
         approve_download=args.approve_download,
         max_patients=args.max_patients,
         organ_fraction=float(args.organ_fraction),
+        cut_ratio=float(args.cut_ratio),
         download_dicom=download_dicom,
         tcga_project=args.tcga_project,
         tcia_collection=args.tcia_collection,

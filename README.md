@@ -168,6 +168,8 @@ Useful flags:
 | `--approve-download` | Required for live fetch (human gate) |
 | `--no-dicom` | Metadata/mutations only (skip DICOM + radiomics) |
 | `--max-patients N` | Cap after full i&g intersection |
+| `--organ-fraction F` | Min high-air slice fraction for chest CT selection (default 0.3) |
+| `--cut-ratio F` | Crop to disease organ (+10px margin) when air-fraction **or** TotalSegmentator organ-voxel fraction is below F, or metadata is not a focused disease-site CT / is wide-FOV (default 0.35) |
 | `--patient-id ID` | Restrict to one patient (or comma-separated IDs) |
 | `--seg-model ID` | Force segmentation model (skip agent ranking), e.g. `nnunet_msd_lung` |
 | `--modality CT` / `MR` | Override default modality |
