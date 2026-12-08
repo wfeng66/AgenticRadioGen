@@ -649,6 +649,82 @@ def test_fg_crop_keeps_nodule_in_patch() -> None:
     assert hits == 20
 
 
+def test_apply_train_augmentations_preserves_shapes_and_label_binary() -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
+        apply_train_augmentations,
+    )
+
+    rng = np.random.default_rng(0)
+    image = rng.normal(size=(16, 24, 24)).astype(np.float32)
+    label = np.zeros((16, 24, 24), dtype=np.float32)
+    label[4:8, 8:12, 8:12] = 1.0
+    img2, lab2 = apply_train_augmentations(image, label)
+    assert img2.shape == image.shape
+    assert lab2.shape == label.shape
+    assert set(np.unique(lab2).tolist()).issubset({0.0, 1.0})
+    assert lab2.sum() == pytest.approx(label.sum(), abs=1e-3)
+
+
+def test_set_encoder_trainable_freezes_named_encoder() -> None:
+    import torch
+    from torch import nn
+
+    from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
+        set_encoder_trainable,
+    )
+
+    class _FakeNnUNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv_blocks_context = nn.ModuleList(
+                [nn.Conv3d(1, 2, 1), nn.Conv3d(2, 4, 1)]
+            )
+            self.td = nn.ModuleList([nn.MaxPool3d(2)])
+            self.conv_blocks_localization = nn.ModuleList([nn.Conv3d(4, 2, 1)])
+            self.seg_outputs = nn.ModuleList([nn.Conv3d(2, 2, 1)])
+
+    model = _FakeNnUNet()
+    n = set_encoder_trainable(model, trainable=False)
+    assert n > 0
+    assert all(not p.requires_grad for p in model.conv_blocks_context.parameters())
+    assert all(not p.requires_grad for p in model.td.parameters())
+    assert all(p.requires_grad for p in model.conv_blocks_localization.parameters())
+    assert all(p.requires_grad for p in model.seg_outputs.parameters())
+    set_encoder_trainable(model, trainable=True)
+    assert all(p.requires_grad for p in model.parameters())
+
+
+def test_cli_freeze_and_augm_defaults() -> None:
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "finetune_segmentation.py"
+    spec = importlib.util.spec_from_file_location("finetune_segmentation_cli_freeze", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    p = mod.build_parser()
+    args = p.parse_args(
+        ["--model", "nnunet", "--data-path", ".", "--out-ckpt", "out.pt"]
+    )
+    assert args.freeze == 10
+    assert args.augm is False
+    args2 = p.parse_args(
+        [
+            "--model",
+            "nnunet",
+            "--data-path",
+            ".",
+            "--out-ckpt",
+            "out.pt",
+            "--freeze",
+            "0",
+            "--augm",
+        ]
+    )
+    assert args2.freeze == 0
+    assert args2.augm is True
+
+
 def test_binary_seg_metrics_shift_has_surface_error() -> None:
     gt = np.zeros((16, 16, 16), dtype=bool)
     gt[4:10, 4:10, 4:10] = True

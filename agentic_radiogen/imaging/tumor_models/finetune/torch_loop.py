@@ -94,6 +94,8 @@ def run_torch_finetune(
             "n_train": len(train_cases),
             "n_eval": len(eval_cases),
             "epochs": int(cfg.epochs),
+            "freeze_epochs": int(getattr(cfg, "freeze_epochs", 10) or 0),
+            "augm": bool(getattr(cfg, "augm", False)),
             "pretrained_catalog": str(catalog),
             "train_init": str(init_path),
             "pretrained": str(catalog),
@@ -128,9 +130,12 @@ def run_torch_finetune(
     except ImportError:
         monai = None  # type: ignore[assignment]
 
+    freeze_epochs = max(0, int(getattr(cfg, "freeze_epochs", 10) or 0))
+    use_augm = bool(getattr(cfg, "augm", False))
     log(
         f"[finetune] backend={backend_name} mode={mode} device={device} "
         f"monai={monai_ver} epochs={cfg.epochs} "
+        f"freeze={freeze_epochs} augm={use_augm} "
         f"n_train={len(train_cases)} n_eval={len(eval_cases)}",
         enabled=True,
     )
@@ -186,6 +191,7 @@ def run_torch_finetune(
             training=True,
             intensity=intensity,
             fg_oversample=0.67,
+            augm=use_augm,
         ),
         batch_size=max(1, int(cfg.batch_size)),
         shuffle=True,
@@ -292,10 +298,29 @@ def run_torch_finetune(
             "(pass --lr to override)",
             enabled=True,
         )
-    optim = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optim, T_max=max(1, int(cfg.epochs)), eta_min=lr * 0.1
-    )
+
+    def _make_optim():
+        params = [p for p in model.parameters() if p.requires_grad]
+        if not params:
+            raise RuntimeError("No trainable parameters after freeze setup")
+        return torch.optim.AdamW(params, lr=lr, weight_decay=1e-5)
+
+    def _make_scheduler(opt):
+        return torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt, T_max=max(1, int(cfg.epochs)), eta_min=lr * 0.1
+        )
+
+    encoder_frozen = False
+    if freeze_epochs > 0:
+        n_frozen = set_encoder_trainable(model, trainable=False)
+        encoder_frozen = True
+        log(
+            f"[finetune] Freezing encoder for first {freeze_epochs} epoch(s) "
+            f"({n_frozen} param tensors); decoder/head trainable",
+            enabled=True,
+        )
+    optim = _make_optim()
+    scheduler = _make_scheduler(optim)
 
     best_score = (
         float(baseline["dice"])
@@ -307,10 +332,30 @@ def run_torch_finetune(
     last_eval: dict[str, float] | None = baseline
 
     for epoch in range(1, int(cfg.epochs) + 1):
+        if encoder_frozen and epoch == freeze_epochs + 1:
+            n_unfroze = set_encoder_trainable(model, trainable=True)
+            encoder_frozen = False
+            optim = _make_optim()
+            # Keep cosine schedule aligned with remaining epochs.
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optim,
+                T_max=max(1, int(cfg.epochs) - freeze_epochs),
+                eta_min=lr * 0.1,
+            )
+            log(
+                f"[finetune] Unfroze encoder at epoch {epoch} "
+                f"({n_unfroze} param tensors now trainable)",
+                enabled=True,
+            )
         train_m = train_one_epoch(model, train_loader, loss_fn, optim, device)
         scheduler.step()
         last_train = train_m
-        row: dict[str, Any] = {"epoch": epoch, "train": train_m, "lr": lr}
+        row: dict[str, Any] = {
+            "epoch": epoch,
+            "train": train_m,
+            "lr": lr,
+            "encoder_frozen": encoder_frozen or epoch <= freeze_epochs,
+        }
 
         if mode == "evl" and eval_loader is not None:
             eval_m = evaluate_loader(model, eval_loader, loss_fn, device)
@@ -891,6 +936,77 @@ def _work_dir(cfg: FineTuneConfig) -> Path:
     ).resolve()
 
 
+def set_encoder_trainable(model, *, trainable: bool) -> int:
+    """Freeze/unfreeze encoder (backbone); keep decoder/seg head as-is when freezing.
+
+    Returns the number of parameter tensors whose ``requires_grad`` was set.
+    """
+    encoder_mods = _encoder_modules(model)
+    n = 0
+    if encoder_mods:
+        for mod in encoder_mods:
+            for p in mod.parameters():
+                p.requires_grad = bool(trainable)
+                n += 1
+        return n
+    # Fallback: freeze/unfreeze the first half of named parameters.
+    named = list(model.named_parameters())
+    cut = max(1, len(named) // 2)
+    for _name, p in named[:cut]:
+        p.requires_grad = bool(trainable)
+        n += 1
+    return n
+
+
+def _encoder_modules(model) -> list[Any]:
+    """Return encoder submodules for nnU-Net Generic_UNet or MONAI UNet."""
+    mods: list[Any] = []
+    # nnU-Net v1 Generic_UNet
+    ctx = getattr(model, "conv_blocks_context", None)
+    if ctx is not None:
+        mods.extend(list(ctx))
+        td = getattr(model, "td", None)
+        if td is not None:
+            mods.extend(list(td))
+        return mods
+    # MONAI UNet: Sequential of Down…Bottom…Up… — freeze the down path.
+    seq = getattr(model, "model", None)
+    if seq is not None and hasattr(seq, "__len__") and len(seq) >= 2:
+        # First half of blocks ≈ encoder + bottleneck.
+        cut = max(1, len(seq) // 2)
+        mods.extend([seq[i] for i in range(cut)])
+        return mods
+    return []
+
+
+def apply_train_augmentations(
+    image: np.ndarray, label: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Safe CT tumor-seg augs: axis flips, 90° in-plane rot, mild intensity.
+
+    Applied on the cropped patch. Label receives geometric transforms only.
+    """
+    img = np.asarray(image, dtype=np.float32)
+    lab = np.asarray(label, dtype=np.float32)
+    # Axis flips (z, y, x).
+    for axis in (0, 1, 2):
+        if float(np.random.rand()) < 0.5:
+            img = np.flip(img, axis=axis)
+            lab = np.flip(lab, axis=axis)
+    # 90° rotations in-plane (axes y,x → 1,2).
+    k = int(np.random.randint(0, 4))
+    if k:
+        img = np.rot90(img, k=k, axes=(1, 2))
+        lab = np.rot90(lab, k=k, axes=(1, 2))
+    # Mild intensity jitter (image only).
+    if float(np.random.rand()) < 0.8:
+        scale = float(np.random.uniform(0.9, 1.1))
+        shift = float(np.random.uniform(-0.1, 0.1))
+        img = img * scale + shift
+    # Contiguous arrays for torch.
+    return np.ascontiguousarray(img), np.ascontiguousarray(lab)
+
+
 class NiftiSegDataset:
     """NIfTI dataset with nnU-Net-style foreground-aware patch sampling."""
 
@@ -902,12 +1018,14 @@ class NiftiSegDataset:
         training: bool = True,
         intensity: dict[str, float] | None = None,
         fg_oversample: float = 0.67,
+        augm: bool = False,
     ) -> None:
         self.cases = cases
         self.patch_size = patch_size
         self.training = training
         self.intensity = intensity
         self.fg_oversample = float(fg_oversample)
+        self.augm = bool(augm)
 
     def __len__(self) -> int:
         return len(self.cases)
@@ -939,6 +1057,8 @@ class NiftiSegDataset:
             training=self.training,
             fg_oversample=self.fg_oversample,
         )
+        if self.training and self.augm:
+            image_t, label_t = apply_train_augmentations(image_t, label_t)
         return {
             "image": torch.from_numpy(image_t[None]).float(),
             "label": torch.from_numpy(label_t[None]).float(),

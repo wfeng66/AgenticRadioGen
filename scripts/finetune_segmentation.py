@@ -137,6 +137,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Learning rate (nnU-Net backend auto-lowers 1e-4 → 1e-5 unless overridden).",
     )
     p.add_argument(
+        "--freeze",
+        type=int,
+        default=10,
+        metavar="N",
+        help=(
+            "Freeze encoder/backbone for the first N epochs, then unfreeze "
+            "(default: 10). Pass 0 to train all weights from epoch 1."
+        ),
+    )
+    p.add_argument(
+        "--augm",
+        action="store_true",
+        help=(
+            "Enable train-time augmentations: axis flips, 90° in-plane rotations, "
+            "mild intensity jitter (off unless this flag is set). Eval unaugmented."
+        ),
+    )
+    p.add_argument(
         "--val-frac",
         type=float,
         default=0.2,
@@ -212,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         allow_download=not args.no_download,
         dry_run=args.dry_run,
+        freeze_epochs=max(0, int(args.freeze)),
+        augm=bool(args.augm),
     )
     result = run_finetune(cfg)
     payload = {

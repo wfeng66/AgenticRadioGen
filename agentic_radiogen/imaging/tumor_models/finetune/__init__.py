@@ -50,7 +50,8 @@ def run_finetune(cfg: FineTuneConfig) -> FineTuneResult:
     spec = resolve_spec(model)
     log(
         f"[finetune] model={model} mode={cfg.mode} runner={spec.runner} "
-        f"dataset={cfg.dataset} data_path={cfg.data_path} epochs={cfg.epochs}",
+        f"dataset={cfg.dataset} data_path={cfg.data_path} epochs={cfg.epochs} "
+        f"freeze={getattr(cfg, 'freeze_epochs', 10)} augm={getattr(cfg, 'augm', False)}",
         enabled=True,
     )
     cases = discover_cases(cfg.dataset, Path(cfg.data_path))

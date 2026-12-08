@@ -38,6 +38,10 @@ class FineTuneConfig:
     device: str = "cuda"
     allow_download: bool = True
     dry_run: bool = False
+    # Freeze encoder for the first N epochs (0 = never freeze).
+    freeze_epochs: int = 10
+    # Train-time patch augmentations (flips / 90° rot / mild intensity).
+    augm: bool = False
     extra: dict[str, str] = field(default_factory=dict)
 
 
