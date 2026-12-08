@@ -665,6 +665,22 @@ def test_apply_train_augmentations_preserves_shapes_and_label_binary() -> None:
     assert lab2.sum() == pytest.approx(label.sum(), abs=1e-3)
 
 
+def test_apply_train_augmentations_keeps_noncubic_shape() -> None:
+    """nnU-Net patches like 80×192×160 must stay stackable after rot90."""
+    from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
+        apply_train_augmentations,
+    )
+
+    shape = (80, 192, 160)
+    rng = np.random.default_rng(1)
+    image = rng.normal(size=shape).astype(np.float32)
+    label = (rng.random(size=shape) > 0.98).astype(np.float32)
+    for _ in range(20):
+        img2, lab2 = apply_train_augmentations(image, label)
+        assert img2.shape == shape
+        assert lab2.shape == shape
+
+
 def test_set_encoder_trainable_freezes_named_encoder() -> None:
     import torch
     from torch import nn

@@ -985,9 +985,12 @@ def apply_train_augmentations(
     """Safe CT tumor-seg augs: axis flips, 90° in-plane rot, mild intensity.
 
     Applied on the cropped patch. Label receives geometric transforms only.
+    nnU-Net patches are often non-cubic (e.g. 80×192×160); ``rot90`` can swap
+    Y/X, so the result is center-cropped/padded back to the input shape.
     """
     img = np.asarray(image, dtype=np.float32)
     lab = np.asarray(label, dtype=np.float32)
+    target_shape = tuple(int(s) for s in img.shape)
     # Axis flips (z, y, x).
     for axis in (0, 1, 2):
         if float(np.random.rand()) < 0.5:
@@ -998,6 +1001,8 @@ def apply_train_augmentations(
     if k:
         img = np.rot90(img, k=k, axes=(1, 2))
         lab = np.rot90(lab, k=k, axes=(1, 2))
+    if tuple(img.shape) != target_shape:
+        img, lab = _center_crop_or_pad_pair(img, lab, target_shape)
     # Mild intensity jitter (image only).
     if float(np.random.rand()) < 0.8:
         scale = float(np.random.uniform(0.9, 1.1))
@@ -1005,6 +1010,35 @@ def apply_train_augmentations(
         img = img * scale + shift
     # Contiguous arrays for torch.
     return np.ascontiguousarray(img), np.ascontiguousarray(lab)
+
+
+def _center_crop_or_pad_pair(
+    image: np.ndarray,
+    label: np.ndarray,
+    shape: tuple[int, int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Center-crop or zero-pad ``image``/``label`` to ``shape`` (z,y,x)."""
+    out_i = np.zeros(shape, dtype=np.float32)
+    out_l = np.zeros(shape, dtype=np.float32)
+    src_shape = image.shape
+    src_slices = []
+    dst_slices = []
+    for s_src, s_dst in zip(src_shape, shape):
+        if s_src >= s_dst:
+            start = (s_src - s_dst) // 2
+            src_slices.append(slice(start, start + s_dst))
+            dst_slices.append(slice(0, s_dst))
+        else:
+            start = (s_dst - s_src) // 2
+            src_slices.append(slice(0, s_src))
+            dst_slices.append(slice(start, start + s_src))
+    out_i[dst_slices[0], dst_slices[1], dst_slices[2]] = image[
+        src_slices[0], src_slices[1], src_slices[2]
+    ]
+    out_l[dst_slices[0], dst_slices[1], dst_slices[2]] = label[
+        src_slices[0], src_slices[1], src_slices[2]
+    ]
+    return out_i, out_l
 
 
 class NiftiSegDataset:
