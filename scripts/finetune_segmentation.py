@@ -17,6 +17,9 @@ python scripts/finetune_segmentation.py \\
   --out-ckpt outputs/finetune/nnunet_ntcia/best.pt \\
   --mode evl --epoch 50
 
+# ``--model nnunet`` auto-downloads Task006_Lung (Zenodo #4003545) into
+# data_cache/seg_models/nnunet_msd_lung/ on first use if weights are missing.
+
 Dataset layouts under ``--data-path``
 -------------------------------------
 - LIDC-IDRI: ``LIDC-IDRI-*/<study>/<series>/*.dcm`` (+ XML in-tree or
@@ -70,8 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--model",
         default=None,
-        help="Model to fine-tune (e.g. nnunet, nnunet_msd_lung, monai_vista3d, "
-        "monai_swin_unetr_ssl). Loads catalog pretrained weights unless --in-ckpt.",
+        help=(
+            "Model to fine-tune (e.g. nnunet, nnunet_msd_lung, monai_vista3d, "
+            "monai_swin_unetr_ssl). Catalog pretrained weights are resolved "
+            "automatically; for nnunet/nnunet_msd_lung that means Task006_Lung "
+            "(Medical Segmentation Decathlon, Zenodo #4003545) under "
+            "data_cache/seg_models/nnunet_msd_lung/, downloaded on first use "
+            "unless --no-download. Use --in-ckpt only to continue a prior "
+            "fine-tune (baseline still uses the catalog download)."
+        ),
     )
     p.add_argument(
         "--dataset",
@@ -110,7 +120,28 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "tune-only: train on all data. "
             "evl/eval: hold out 20%% for evaluation; print baseline metrics "
-            "before fine-tune and train/eval metrics each epoch; save best ckpt."
+            "before fine-tune and train/eval metrics each epoch; save best ckpt. "
+            "The train/eval case IDs are written to <work-dir>/split.json and "
+            "reused on later runs (override with --split-log)."
+        ),
+    )
+    p.add_argument(
+        "--no-tune",
+        action="store_true",
+        help=(
+            "Skip fine-tuning. Force the evl holdout split, load catalog "
+            "(or --in-ckpt) weights, and evaluate all metrics on the eval set "
+            "only. Writes prediction masks under <work-dir>/pred_masks/."
+        ),
+    )
+    p.add_argument(
+        "--split-log",
+        type=Path,
+        default=None,
+        help=(
+            "JSON file recording train/eval case IDs for --mode evl "
+            "(default: <work-dir>/split.json). Reused when present so splits "
+            "stay fixed across runs."
         ),
     )
     p.add_argument(
@@ -170,7 +201,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-download",
         action="store_true",
-        help="Do not auto-download pretrained weights if missing.",
+        help=(
+            "Do not auto-download pretrained weights if missing. "
+            "By default, nnunet/nnunet_msd_lung fetches Task006_Lung from "
+            "Zenodo #4003545 when the cache is empty."
+        ),
     )
     p.add_argument(
         "--dry-run",
@@ -211,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("the following arguments are required: " + ", ".join(missing))
 
     mode = "evl" if args.mode == "eval" else args.mode
+    if args.no_tune and mode == "tune-only":
+        mode = "evl"
 
     cfg = FineTuneConfig(
         model=args.model,
@@ -232,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         freeze_epochs=max(0, int(args.freeze)),
         augm=bool(args.augm),
+        no_tune=bool(args.no_tune),
+        split_log=args.split_log,
     )
     result = run_finetune(cfg)
     payload = {

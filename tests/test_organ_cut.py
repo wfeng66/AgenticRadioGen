@@ -245,6 +245,9 @@ def test_fetch_applies_organ_cut(
         tcia=TciaClient(cache_dir=tmp_path / "cache"),
         download_dicom=True,
         extract_radiomics=True,
+        # Never write into the repo's real ./segm_rslt during unit tests.
+        segm_dir=tmp_path / "segm_rslt",
+        store_segm=True,
     )
     catalog.last_intermediate = {
         "disease_query": "lung cancer",
@@ -286,3 +289,5 @@ def test_fetch_applies_organ_cut(
     assert seen.get("volume") is not None
     assert tuple(seen["volume"].shape) != vol.shape
     assert "organ_cut=" in (catalog.last_imaging_notes[-1] if catalog.last_imaging_notes else "")
+    assert catalog.last_segmentation_log
+    assert catalog.last_segmentation_log[-1].get("series_uid") == "uid-wb"

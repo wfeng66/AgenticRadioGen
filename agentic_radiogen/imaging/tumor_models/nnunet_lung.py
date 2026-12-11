@@ -70,31 +70,54 @@ def nnunet_lung_available() -> bool:
     return nnunet_lung_model_dir() is not None or bool(download_url())
 
 
-def ensure_nnunet_msd_lung(*, verbose: bool = True, allow_download: bool = True) -> Path:
-    """Locate or download+install Task006 trainer folder; return path."""
-    existing = nnunet_lung_model_dir()
-    if existing is not None:
-        log(
-            f"[seg-model] Reusing nnU-Net MSD lung → {existing}",
-            enabled=verbose,
-        )
-        return existing
+def ensure_nnunet_msd_lung(
+    *,
+    verbose: bool = True,
+    allow_download: bool = True,
+    force: bool = False,
+) -> Path:
+    """Locate or download+install Task006 trainer folder; return path.
+
+    Downloads Medical Segmentation Decathlon Task006_Lung from Zenodo record
+    ``4003545`` into ``data_cache/seg_models/nnunet_msd_lung/`` when missing
+    (unless ``allow_download`` is False). Pass ``force=True`` to re-download /
+    re-extract even if a trainer folder is already present.
+    """
+    if not force:
+        existing = nnunet_lung_model_dir()
+        if existing is not None:
+            log(
+                f"[seg-model] Reusing nnU-Net MSD lung (Task006) → {existing}",
+                enabled=verbose,
+            )
+            return existing
 
     if not allow_download:
         raise FileNotFoundError(
-            "nnU-Net MSD lung weights missing and download disabled"
+            "nnU-Net MSD lung (Task006_Lung) weights missing and download "
+            "disabled (--no-download). Re-run without --no-download to fetch "
+            f"Zenodo #4003545, or set AGENTIC_RADIOGEN_NNUNET_LUNG_URL. "
+            f"Expected cache: {cache_root()}"
         )
 
     dest = cache_root()
     dest.mkdir(parents=True, exist_ok=True)
     url = download_url()
     zip_path = dest / "Task006_Lung.zip"
-    log(
-        f"[seg-model] Downloading nnU-Net Task006_Lung (~5GB) from Zenodo "
-        f"(first use only)…\n  → {url}",
-        enabled=verbose,
-    )
-    _download_file(url, zip_path, verbose=verbose)
+    if zip_path.is_file() and force:
+        log(
+            f"[seg-model] Re-extracting existing Task006_Lung.zip → {dest}",
+            enabled=verbose,
+        )
+    else:
+        log(
+            f"[seg-model] Downloading nnU-Net Task006_Lung "
+            f"(Medical Segmentation Decathlon, Zenodo #4003545, ~5GB)…\n"
+            f"  → {url}\n"
+            f"  → cache {dest}",
+            enabled=verbose,
+        )
+        _download_file(url, zip_path, verbose=verbose)
     log(f"[seg-model] Extracting {zip_path.name} → {dest}", enabled=verbose)
     _extract_zip(zip_path, dest)
     # Zip is large; keep it so re-extract is possible, but mark ready.
@@ -106,7 +129,7 @@ def ensure_nnunet_msd_lung(*, verbose: bool = True, allow_download: bool = True)
             f"Downloaded Task006_Lung but no trainer folder found under {dest}. "
             "Expected plans.pkl (v1) or plans.json (v2) with fold checkpoints."
         )
-    log(f"[seg-model] Installed nnU-Net MSD lung → {hit}", enabled=verbose)
+    log(f"[seg-model] Installed nnU-Net MSD lung (Task006) → {hit}", enabled=verbose)
     return hit
 
 

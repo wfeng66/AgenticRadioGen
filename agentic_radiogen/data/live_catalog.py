@@ -36,6 +36,7 @@ from agentic_radiogen.util.progress import log, progress_enabled, progress_iter
 _SEGM_LOG_FIELDS = (
     "patient_id",
     "image_path",
+    "series_uid",
     "diagnosis",
     "segmentation_model",
     "models_attempted",
@@ -1049,6 +1050,7 @@ class LiveCatalog:
                                         "image_path": str(
                                             Path(downloaded).resolve()
                                         ),
+                                        "series_uid": str(uid or ""),
                                         "diagnosis": diagnosis,
                                         "segmentation_model": "",
                                         "models_attempted": "",
@@ -1318,6 +1320,9 @@ class LiveCatalog:
                             {
                                 "patient_id": pid,
                                 "image_path": viz_image,
+                                # Keep original DICOM SeriesInstanceUID even when
+                                # image_path points at an organ-cut NIfTI under segm_rslt/.
+                                "series_uid": str(chosen_series_uid or ""),
                                 "diagnosis": diagnosis,
                                 "segmentation_model": str(model_id),
                                 "models_attempted": str(
@@ -1363,6 +1368,11 @@ class LiveCatalog:
                         {
                             "patient_id": pid,
                             "image_path": str(img_path),
+                            "series_uid": str(
+                                chosen_series_uid
+                                or getattr(rec, "series_uid", "")
+                                or ""
+                            ),
                             "diagnosis": diagnosis,
                             "segmentation_model": "",
                             "models_attempted": "",
@@ -1443,17 +1453,50 @@ class LiveCatalog:
         return fetched
 
     def _write_segmentation_log(self) -> str | None:
-        """Write one-row-per-image segmentation CSV under ``segm_rslt``."""
+        """Write one-row-per-image segmentation CSV under ``segm_rslt``.
+
+        Merges with any existing ``segmentation_log.csv`` so a short re-fetch
+        does not wipe prior patients. New rows for the same
+        ``(patient_id, series_uid, status-prefix)`` replace older ones; other
+        prior rows are kept.
+        """
         rows = list(self.last_segmentation_log)
         if not rows:
             return None
         out_dir = Path(self.segm_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / "segmentation_log.csv"
+        merged: dict[str, dict[str, str]] = {}
+
+        def _row_key(row: dict[str, str]) -> str:
+            pid = str(row.get("patient_id") or "").strip()
+            uid = str(row.get("series_uid") or "").strip()
+            status = str(row.get("status") or "").strip()
+            # Keep success vs discarded rows distinct for the same patient.
+            kind = "success" if status.startswith("success") else status.split(";", 1)[0]
+            return f"{pid}|{uid}|{kind}"
+
+        if path.is_file():
+            try:
+                with path.open("r", encoding="utf-8-sig", newline="") as fh:
+                    for old in csv.DictReader(fh):
+                        merged[_row_key(old)] = {
+                            k: str(old.get(k, "") or "") for k in _SEGM_LOG_FIELDS
+                        }
+            except Exception:
+                merged = {}
+        for row in rows:
+            merged[_row_key(row)] = {
+                k: str(row.get(k, "") or "") for k in _SEGM_LOG_FIELDS
+            }
+        ordered = sorted(
+            merged.values(),
+            key=lambda r: (str(r.get("patient_id") or ""), str(r.get("series_uid") or "")),
+        )
         with path.open("w", encoding="utf-8", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=list(_SEGM_LOG_FIELDS))
             writer.writeheader()
-            for row in rows:
+            for row in ordered:
                 writer.writerow({k: row.get(k, "") for k in _SEGM_LOG_FIELDS})
         self.last_segmentation_log_path = str(path.resolve())
         return self.last_segmentation_log_path

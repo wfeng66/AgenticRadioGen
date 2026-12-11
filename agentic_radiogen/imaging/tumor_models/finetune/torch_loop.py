@@ -41,10 +41,26 @@ def split_for_mode(
     mode: str,
     val_frac: float,
     seed: int,
+    split_log: Path | None = None,
+    dataset: str = "",
 ) -> tuple[list[CasePair], list[CasePair]]:
+    """Split cases into train / eval; optionally persist and reuse the split.
+
+    When ``split_log`` exists it is loaded and case IDs are remapped onto the
+    current ``cases`` list so later runs keep the same holdout. New case IDs
+    (not in the log) are appended to train and the log is rewritten.
+    """
     mode = normalize_mode(mode)
     if mode == "tune-only":
         return list(cases), []
+
+    by_id = {c.case_id: c for c in cases}
+    if split_log is not None and Path(split_log).is_file():
+        train, val = _load_split_log(
+            Path(split_log), by_id=by_id, dataset=dataset, seed=seed, val_frac=val_frac
+        )
+        return train, val
+
     rng = random.Random(seed)
     order = list(cases)
     rng.shuffle(order)
@@ -56,6 +72,116 @@ def split_for_mode(
     train = order[n_val:]
     if not train:
         train, val = order[:-1], order[-1:]
+    if split_log is not None:
+        _write_split_log(
+            Path(split_log),
+            train=train,
+            eval_cases=val,
+            dataset=dataset,
+            seed=seed,
+            val_frac=frac,
+            mode=mode,
+        )
+    return train, val
+
+
+def _write_split_log(
+    path: Path,
+    *,
+    train: list[CasePair],
+    eval_cases: list[CasePair],
+    dataset: str,
+    seed: int,
+    val_frac: float,
+    mode: str,
+) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "mode": mode,
+        "dataset": dataset,
+        "seed": int(seed),
+        "val_frac": float(val_frac),
+        "n_train": len(train),
+        "n_eval": len(eval_cases),
+        "train_ids": [c.case_id for c in train],
+        "eval_ids": [c.case_id for c in eval_cases],
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    log(
+        f"[finetune] wrote train/eval split → {path} "
+        f"(n_train={len(train)} n_eval={len(eval_cases)})",
+        enabled=True,
+    )
+
+
+def _load_split_log(
+    path: Path,
+    *,
+    by_id: dict[str, CasePair],
+    dataset: str,
+    seed: int,
+    val_frac: float,
+) -> tuple[list[CasePair], list[CasePair]]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    train_ids = [str(x) for x in (raw.get("train_ids") or [])]
+    eval_ids = [str(x) for x in (raw.get("eval_ids") or [])]
+    eval_set = set(eval_ids)
+    train_set = set(train_ids)
+    if train_set & eval_set:
+        raise ValueError(
+            f"Corrupt split log {path}: overlapping train/eval ids "
+            f"{sorted(train_set & eval_set)[:5]}"
+        )
+
+    missing_eval = [i for i in eval_ids if i not in by_id]
+    missing_train = [i for i in train_ids if i not in by_id]
+    if missing_eval or missing_train:
+        log(
+            f"[finetune] split log {path}: "
+            f"{len(missing_train)} train / {len(missing_eval)} eval ids "
+            "not in current dataset (skipped)",
+            enabled=True,
+        )
+
+    train = [by_id[i] for i in train_ids if i in by_id]
+    val = [by_id[i] for i in eval_ids if i in by_id]
+    known = train_set | eval_set
+    new_cases = [c for c in by_id.values() if c.case_id not in known]
+    if new_cases:
+        log(
+            f"[finetune] split log {path}: {len(new_cases)} new case(s) "
+            "appended to train",
+            enabled=True,
+        )
+        train.extend(new_cases)
+
+    if not val:
+        raise ValueError(
+            f"Split log {path} produced an empty eval set after remapping; "
+            "delete it to reshuffle or check case_id stability."
+        )
+    if not train:
+        raise ValueError(
+            f"Split log {path} produced an empty train set after remapping."
+        )
+
+    # Refresh the log so new cases / dropped missing ids stay fixed next time.
+    _write_split_log(
+        path,
+        train=train,
+        eval_cases=val,
+        dataset=str(raw.get("dataset") or dataset),
+        seed=int(raw.get("seed", seed)),
+        val_frac=float(raw.get("val_frac", val_frac)),
+        mode=str(raw.get("mode") or "evl"),
+    )
+    log(
+        f"[finetune] reused train/eval split from {path} "
+        f"(n_train={len(train)} n_eval={len(val)})",
+        enabled=True,
+    )
     return train, val
 
 
@@ -73,12 +199,26 @@ def run_torch_finetune(
     metrics always use those weights. Fine-tuning starts from ``train_init`` when
     set (e.g. ``--in-ckpt``), otherwise from the same catalog weights.
     """
+    no_tune = bool(getattr(cfg, "no_tune", False))
     mode = normalize_mode(cfg.mode)
-    train_cases, eval_cases = split_for_mode(
-        cases, mode=mode, val_frac=cfg.val_frac, seed=cfg.seed
-    )
+    if no_tune:
+        # Eval-only: always use the holdout split (ignore tune-only).
+        mode = "evl"
     work = _work_dir(cfg)
     work.mkdir(parents=True, exist_ok=True)
+    split_log = (
+        Path(cfg.split_log).expanduser().resolve()
+        if getattr(cfg, "split_log", None) is not None
+        else (work / "split.json")
+    )
+    train_cases, eval_cases = split_for_mode(
+        cases,
+        mode=mode,
+        val_frac=cfg.val_frac,
+        seed=cfg.seed,
+        split_log=split_log if mode == "evl" else None,
+        dataset=cfg.dataset,
+    )
     catalog = Path(pretrained).expanduser().resolve()
     init_path = Path(train_init or catalog).expanduser().resolve()
 
@@ -88,6 +228,7 @@ def run_torch_finetune(
         payload = {
             "dry_run": True,
             "mode": mode,
+            "no_tune": no_tune,
             "model": cfg.model,
             "dataset": cfg.dataset,
             "backend": backend_name,
@@ -96,6 +237,7 @@ def run_torch_finetune(
             "epochs": int(cfg.epochs),
             "freeze_epochs": int(getattr(cfg, "freeze_epochs", 10) or 0),
             "augm": bool(getattr(cfg, "augm", False)),
+            "split_log": str(split_log) if mode == "evl" else None,
             "pretrained_catalog": str(catalog),
             "train_init": str(init_path),
             "pretrained": str(catalog),
@@ -109,7 +251,7 @@ def run_torch_finetune(
             model=cfg.model,
             dataset=cfg.dataset,
             mode=mode,
-            notes="dry_run",
+            notes="dry_run" + ("; no_tune" if no_tune else ""),
             history=[payload],
         )
 
@@ -122,6 +264,7 @@ def run_torch_finetune(
     device = torch.device(
         cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu"
     )
+    _cuda_preflight(device)
     monai_ver = "n/a"
     try:
         import monai
@@ -133,8 +276,9 @@ def run_torch_finetune(
     freeze_epochs = max(0, int(getattr(cfg, "freeze_epochs", 10) or 0))
     use_augm = bool(getattr(cfg, "augm", False))
     log(
-        f"[finetune] backend={backend_name} mode={mode} device={device} "
-        f"monai={monai_ver} epochs={cfg.epochs} "
+        f"[finetune] backend={backend_name} mode={mode} "
+        f"{'no_tune=1 ' if no_tune else ''}"
+        f"device={device} monai={monai_ver} epochs={cfg.epochs} "
         f"freeze={freeze_epochs} augm={use_augm} "
         f"n_train={len(train_cases)} n_eval={len(eval_cases)}",
         enabled=True,
@@ -184,6 +328,123 @@ def run_torch_finetune(
 
     loss_fn = _build_dice_ce_loss(monai)
 
+    # Dual holdout protocols: FG-centered patch + full-volume sliding window.
+    eval_loader_fg = None
+    if eval_cases:
+        eval_loader_fg = DataLoader(
+            NiftiSegDataset(
+                eval_cases,
+                patch_size=patch_size,
+                training=False,
+                intensity=intensity,
+                fg_oversample=1.0,
+                augm=False,
+            ),
+            batch_size=1,
+            shuffle=False,
+            num_workers=max(0, int(cfg.num_workers)),
+        )
+    # Epoch model-selection uses FG-centered (tumor always in patch).
+    eval_loader = eval_loader_fg
+
+    history: list[dict[str, Any]] = []
+    baseline: dict[str, float] | None = None
+    baseline_both: dict[str, dict[str, float]] | None = None
+    out = Path(cfg.out_ckpt)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pred_mask_dir = work / "pred_masks"
+
+    if no_tune:
+        if not eval_cases or eval_loader_fg is None:
+            raise RuntimeError(
+                "--no-tune requires a non-empty eval holdout (use --mode evl)"
+            )
+        if init_path != catalog:
+            log(
+                f"[finetune] --no-tune: evaluating weights from {init_path}",
+                enabled=True,
+            )
+            soft_load(model, init_path, map_location=device)
+        else:
+            log(
+                f"[finetune] --no-tune: evaluating catalog weights {catalog}",
+                enabled=True,
+            )
+        log(
+            "[finetune] --no-tune: dual eval on holdout "
+            "(fg_centered + full_volume); writing pred masks…",
+            enabled=True,
+        )
+        final_both = {
+            "fg_centered": evaluate_loader(model, eval_loader_fg, loss_fn, device),
+            "full_volume": evaluate_full_volume(
+                model,
+                eval_cases,
+                loss_fn=loss_fn,
+                device=device,
+                patch_size=patch_size,
+                intensity=intensity,
+                pred_mask_dir=pred_mask_dir,
+            ),
+        }
+        log(
+            format_metrics(
+                "[finetune] no_tune fg_centered", final_both["fg_centered"]
+            ),
+            enabled=True,
+        )
+        log(
+            format_metrics(
+                "[finetune] no_tune full_volume", final_both["full_volume"]
+            ),
+            enabled=True,
+        )
+        history.append(
+            {
+                "epoch": 0,
+                "phase": "no_tune_eval",
+                "eval": final_both,
+                "weights": str(init_path),
+                "pred_mask_dir": str(pred_mask_dir),
+            }
+        )
+        _save_ckpt(
+            out,
+            model=model,
+            cfg=cfg,
+            epoch=0,
+            pretrained=catalog,
+            train_metrics=None,
+            eval_metrics=final_both["fg_centered"],
+            baseline=final_both,
+            mode=mode,
+            backend_name=backend_name,
+        )
+        (work / "history.json").write_text(
+            json.dumps(history, indent=2, default=str), encoding="utf-8"
+        )
+        notes = (
+            f"mode={mode}; no_tune=1; catalog={catalog}; eval_weights={init_path}; "
+            f"pred_mask_dir={pred_mask_dir}; "
+            f"final_fg={final_both['fg_centered'].get('dice', 0.0):.6f}; "
+            f"final_full={final_both['full_volume'].get('dice', 0.0):.6f}; "
+            f"final_fg_f1={final_both['fg_centered'].get('f1', 0.0):.6f}; "
+            f"final_full_f1={final_both['full_volume'].get('f1', 0.0):.6f}"
+        )
+        return FineTuneResult(
+            out_ckpt=out,
+            work_dir=work,
+            n_train=len(train_cases),
+            n_val=len(eval_cases),
+            model=cfg.model,
+            dataset=cfg.dataset,
+            mode=mode,
+            notes=notes,
+            history=history,
+            baseline_metrics=None,
+            best_metrics=final_both,
+        )
+
     train_loader = DataLoader(
         NiftiSegDataset(
             train_cases,
@@ -197,29 +458,6 @@ def run_torch_finetune(
         shuffle=True,
         num_workers=max(0, int(cfg.num_workers)),
     )
-    # Dual holdout protocols: FG-centered patch + full-volume sliding window.
-    eval_loader_fg = None
-    if eval_cases:
-        eval_loader_fg = DataLoader(
-            NiftiSegDataset(
-                eval_cases,
-                patch_size=patch_size,
-                training=False,
-                intensity=intensity,
-                fg_oversample=1.0,
-            ),
-            batch_size=1,
-            shuffle=False,
-            num_workers=0,
-        )
-    # Epoch model-selection uses FG-centered (tumor always in patch).
-    eval_loader = eval_loader_fg
-
-    history: list[dict[str, Any]] = []
-    baseline: dict[str, float] | None = None
-    baseline_both: dict[str, dict[str, float]] | None = None
-    out = Path(cfg.out_ckpt)
-    out.parent.mkdir(parents=True, exist_ok=True)
     if mode == "evl" and eval_loader_fg is not None and eval_cases:
         log(
             "[finetune] Running dual baseline: fg_centered + full_volume "
@@ -425,7 +663,7 @@ def run_torch_finetune(
         soft_load(model, out, map_location=device)
         log(
             "[finetune] Running dual final_test on best ckpt: "
-            "fg_centered + full_volume…",
+            "fg_centered + full_volume (saving pred masks)…",
             enabled=True,
         )
         final_both = {
@@ -437,6 +675,7 @@ def run_torch_finetune(
                 device=device,
                 patch_size=patch_size,
                 intensity=intensity,
+                pred_mask_dir=pred_mask_dir,
             ),
         }
         log(
@@ -459,6 +698,7 @@ def run_torch_finetune(
                 "phase": "final_test",
                 "eval": final_both,
                 "weights": str(out),
+                "pred_mask_dir": str(pred_mask_dir),
             }
         )
         if baseline_both is not None:
@@ -496,6 +736,9 @@ def run_torch_finetune(
             notes += (
                 f"; final_fg={final_both['fg_centered'].get('dice', 0.0):.6f}"
                 f"; final_full={final_both['full_volume'].get('dice', 0.0):.6f}"
+                f"; final_fg_f1={final_both['fg_centered'].get('f1', 0.0):.6f}"
+                f"; final_full_f1={final_both['full_volume'].get('f1', 0.0):.6f}"
+                f"; pred_mask_dir={pred_mask_dir}"
             )
     else:
         notes += f"; final_train_dice={best_score:.6f}"
@@ -517,6 +760,40 @@ def run_torch_finetune(
             else (last_eval if mode == "evl" else last_train)
         ),
     )
+
+
+def _cuda_preflight(device) -> None:
+    """Fail early with a clear message when the GPU/NVML stack is broken."""
+    import torch
+
+    if getattr(device, "type", str(device)) != "cuda":
+        return
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            f"Requested device={device} but torch.cuda.is_available() is False. "
+            "Check CUDA install / CUDA_VISIBLE_DEVICES."
+        )
+    try:
+        idx = device.index if getattr(device, "index", None) is not None else 0
+        name = torch.cuda.get_device_name(idx)
+        free_b, total_b = torch.cuda.mem_get_info(idx)
+        probe = torch.zeros((1,), device=device)
+        del probe
+        torch.cuda.synchronize(device)
+        log(
+            f"[finetune] CUDA ok: {name} free={free_b/1024**3:.1f}GiB/"
+            f"{total_b/1024**3:.1f}GiB (device={device})",
+            enabled=True,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"CUDA device {device} is not usable (NVML/driver/allocator failure). "
+            "This is an environment issue, not a fine-tune config bug. Try: "
+            "`nvidia-smi` on the host, pick a free GPU, "
+            "`CUDA_VISIBLE_DEVICES=<id>`, ensure no stale process holds the GPU, "
+            "and that the NVIDIA driver matches the PyTorch CUDA build. "
+            f"Original error: {exc}"
+        ) from exc
 
 
 def train_one_epoch(model, loader, loss_fn, optim, device) -> dict[str, float]:
@@ -580,10 +857,16 @@ def evaluate_full_volume(
     patch_size: tuple[int, int, int],
     intensity: dict[str, float] | None = None,
     overlap: float = 0.5,
+    pred_mask_dir: Path | None = None,
 ) -> dict[str, float]:
-    """Whole-scan metrics via sliding-window inference (nnU-Net-style)."""
+    """Whole-scan metrics via sliding-window inference (nnU-Net-style).
+
+    When ``pred_mask_dir`` is set, write each case's binary prediction as
+    ``<pred_mask_dir>/<case_id>.nii.gz`` for later inspection.
+    """
     import torch
 
+    from agentic_radiogen.imaging.tumor_models.finetune.lidc_idri import _save_nifti
     from agentic_radiogen.imaging.tumor_models.finetune.nnunet_weights import (
         normalize_ct_volume,
     )
@@ -591,6 +874,9 @@ def evaluate_full_volume(
     model.eval()
     losses: list[float] = []
     metric_rows: list[dict[str, float]] = []
+    pred_index: list[dict[str, Any]] = []
+    if pred_mask_dir is not None:
+        Path(pred_mask_dir).mkdir(parents=True, exist_ok=True)
     with torch.no_grad():
         for case in cases:
             image, spacing = _load_nifti_with_spacing(case.image)
@@ -619,14 +905,42 @@ def evaluate_full_volume(
             except Exception:
                 # Very large volumes may OOM on full DiceCE; metrics still computed.
                 pass
-            metric_rows.append(
-                _batch_metrics(
-                    logits, y, spacing_zyx=spacing, compute_surface=True
-                )
+            row = _batch_metrics(
+                logits, y, spacing_zyx=spacing, compute_surface=True
             )
+            metric_rows.append(row)
+            if pred_mask_dir is not None:
+                pred = (
+                    torch.argmax(logits, dim=1).detach().cpu().numpy()[0] > 0
+                ).astype(np.uint8)
+                # Restore original spatial size if sliding-window padded.
+                pred = pred[: label.shape[0], : label.shape[1], : label.shape[2]]
+                out_path = Path(pred_mask_dir) / f"{case.case_id}.nii.gz"
+                _save_nifti(out_path, pred, spacing_zyx=spacing)
+                pred_index.append(
+                    {
+                        "case_id": case.case_id,
+                        "mask_path": str(out_path),
+                        "dice": row.get("dice"),
+                        "f1": row.get("f1"),
+                        "iou": row.get("iou"),
+                        "pred_voxels": row.get("pred_voxels"),
+                        "gt_voxels": row.get("gt_voxels"),
+                    }
+                )
             del x, y, logits
             if device.type == "cuda":
                 torch.cuda.empty_cache()
+
+    if pred_mask_dir is not None:
+        index_path = Path(pred_mask_dir) / "index.json"
+        index_path.write_text(
+            json.dumps(pred_index, indent=2, default=str), encoding="utf-8"
+        )
+        log(
+            f"[finetune] wrote {len(pred_index)} prediction masks → {pred_mask_dir}",
+            enabled=True,
+        )
 
     out = average_metrics(metric_rows)
     out["loss"] = float(np.mean(losses)) if losses else float("nan")

@@ -14,20 +14,194 @@ from scripts.visualize_segmentation import (
 from agentic_radiogen.data.tcia_client import TciaSeries
 
 
+def test_series_uid_from_row_prefers_log_column_over_cut_path(tmp_path) -> None:
+    from scripts.visualize_segmentation import (
+        _format_series_uid_for_title,
+        _series_uid_from_row,
+    )
+
+    uid = "1.3.6.1.4.1.14519.5.2.1.3023.4012.274012471442236444157059060063"
+    cut = tmp_path / "segm_rslt" / "TCGA-60-2715_cut.nii.gz"
+    cut.parent.mkdir(parents=True)
+    cut.write_bytes(b"x")
+    row = {
+        "image_path": str(cut),
+        "series_uid": uid,
+        "status": "success; organ_cut=z[43:136],y[173:365],x[124:387]",
+    }
+    assert _series_uid_from_row(row, cut) == uid
+    assert _format_series_uid_for_title(uid, row["status"]) == f"series_uid={uid}*"
+    assert _format_series_uid_for_title(uid, "success") == f"series_uid={uid}"
+
+
+def test_series_uid_from_row_rejects_segm_rslt_folder_name(tmp_path) -> None:
+    from scripts.visualize_segmentation import _series_uid_from_row
+
+    cut = tmp_path / "segm_rslt" / "TCGA-60-2715_cut.nii.gz"
+    cut.parent.mkdir(parents=True)
+    cut.write_bytes(b"x")
+    row = {"image_path": str(cut), "status": "success; organ_cut=z[0:1],y[0:1],x[0:1]"}
+    assert _series_uid_from_row(row, cut) == ""
+
+
+def test_series_uid_from_row_reads_tcia_cache_folder(tmp_path) -> None:
+    from scripts.visualize_segmentation import _series_uid_from_row
+
+    uid = "1.3.6.1.4.1.14519.5.2.1.9999.1.2.3"
+    series = tmp_path / "data_cache" / "tcia" / uid
+    series.mkdir(parents=True)
+    row = {"image_path": str(series)}
+    assert _series_uid_from_row(row, series) == uid
+
+
+def test_backup_mask_used_when_live_mask_shape_mismatches(tmp_path) -> None:
+    from scripts.visualize_segmentation import _backup_mask_candidate
+
+    live = tmp_path / "segm_rslt" / "TCGA-17-Z018.nii.gz"
+    bak = tmp_path / "segm_rslt_bak" / "TCGA-17-Z018.nii.gz"
+    live.parent.mkdir()
+    bak.parent.mkdir()
+    live.write_bytes(b"x")
+    bak.write_bytes(b"y")
+    assert _backup_mask_candidate(live) == bak
+
+
+def test_fit_z_crop_to_mask_infers_window() -> None:
+    from scripts.visualize_segmentation import _fit_z_crop_to_mask
+
+    volume = np.zeros((60, 32, 32), dtype=np.float32)
+    volume[:] = 100  # soft tissue-ish filler
+    volume[10:30] = -800  # lung-ish slab
+    z0, z1 = _fit_z_crop_to_mask(volume, (20, 32, 32))
+    assert z1 - z0 == 20
+    assert 8 <= z0 <= 12
+
+
 def test_apply_organ_cut_crops_volume_to_mask_shape() -> None:
     volume = np.zeros((267, 512, 512), dtype=np.float32)
     volume[0:164, 141:399, 85:416] = 1.0
     pet = np.zeros_like(volume)
     pet[0:164, 141:399, 85:416] = 2.0
-    cropped, pet_c, note = visualize_segmentation._apply_organ_cut_to_match_mask(
+    aligned = visualize_segmentation._apply_organ_cut_to_match_mask(
         volume,
         (164, 258, 331),
         status="success; organ_cut=z[0:164],y[141:399],x[85:416]",
         pet_volume=pet,
     )
+    assert aligned is not None
+    cropped, pet_c, note, spacing = aligned
     assert cropped.shape == (164, 258, 331)
     assert pet_c is not None and pet_c.shape == (164, 258, 331)
     assert "applied organ-cut crop" in note
+    assert spacing is None  # bbox crop keeps caller spacing
+
+
+def test_apply_organ_cut_returns_cut_nifti_spacing(tmp_path) -> None:
+    """DICOM→cut swap must return the cut file spacing for MPR aspects."""
+    sitk = pytest.importorskip("SimpleITK")
+
+    mask_path = tmp_path / "TCGA-34-5234.nii.gz"
+    cut_path = tmp_path / "TCGA-34-5234_cut.nii.gz"
+    cut_arr = np.zeros((8, 6, 7), dtype=np.float32)
+    cut_img = sitk.GetImageFromArray(cut_arr)
+    # SimpleITK spacing is (x, y, z); loader returns (z, y, x).
+    cut_img.SetSpacing((0.7, 0.7, 0.625))
+    sitk.WriteImage(cut_img, str(cut_path))
+    sitk.WriteImage(sitk.GetImageFromArray(np.zeros_like(cut_arr)), str(mask_path))
+
+    # Thick-slice DICOM-like volume that does not match the mask shape.
+    dicom_like = np.zeros((3, 16, 16), dtype=np.float32)
+    aligned = visualize_segmentation._apply_organ_cut_to_match_mask(
+        dicom_like,
+        cut_arr.shape,
+        status="success; organ_cut=z[9:456],y[86:381],x[60:456]",
+        mask_path=mask_path,
+    )
+    assert aligned is not None
+    vol, _pet, note, spacing = aligned
+    assert vol.shape == cut_arr.shape
+    assert "loaded organ-cut CT" in note
+    assert spacing is not None
+    assert spacing == pytest.approx((0.625, 0.7, 0.7))
+    # With cut spacing, coronal aspect is ~1; thick DICOM spacing would be >>1.
+    _axial, coronal, _sag = _mpr_aspects(spacing)
+    assert coronal == pytest.approx(0.625 / 0.7)
+
+
+def test_apply_organ_cut_prefers_cut_nifti_over_bbox(tmp_path) -> None:
+    """When bbox crop shape-matches but voxels differ, use the saved cut CT."""
+    sitk = pytest.importorskip("SimpleITK")
+
+    mask_path = tmp_path / "TCGA-34-5239.nii.gz"
+    cut_path = tmp_path / "TCGA-34-5239_cut.nii.gz"
+    cut_arr = np.full((4, 5, 6), 100.0, dtype=np.float32)
+    cut_img = sitk.GetImageFromArray(cut_arr)
+    cut_img.SetSpacing((1.0, 1.0, 1.0))
+    sitk.WriteImage(cut_img, str(cut_path))
+    sitk.WriteImage(sitk.GetImageFromArray(np.zeros_like(cut_arr)), str(mask_path))
+
+    # Full FOV whose organ_cut bbox has the mask shape but different HU.
+    dicom_like = np.full((8, 10, 12), -900.0, dtype=np.float32)
+    aligned = visualize_segmentation._apply_organ_cut_to_match_mask(
+        dicom_like,
+        cut_arr.shape,
+        status="success; organ_cut=z[0:4],y[0:5],x[0:6]",
+        mask_path=mask_path,
+    )
+    assert aligned is not None
+    vol, _pet, note, _spacing = aligned
+    assert "loaded organ-cut CT" in note
+    np.testing.assert_array_equal(vol, cut_arr)
+
+
+def test_pet_overlay_matching_cut_skips_when_crop_differs(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    cut = np.full((2, 3, 4), 100.0, dtype=np.float32)
+    dicom = np.full((4, 6, 8), -900.0, dtype=np.float32)
+    monkeypatch.setattr(
+        visualize_segmentation,
+        "_load_volume_and_spacing",
+        lambda _path: (dicom, (1.0, 1.0, 1.0)),
+    )
+    monkeypatch.setattr(
+        visualize_segmentation,
+        "_load_pet_in_ct_space",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not fuse PET")),
+    )
+    pet = visualize_segmentation._pet_overlay_matching_cut_ct(
+        cut,
+        dicom_path=tmp_path / "ct",
+        pet_path=tmp_path / "pet",
+        status="success; organ_cut=z[0:2],y[0:3],x[0:4]",
+    )
+    assert pet is None
+    assert "PET overlay skipped" in capsys.readouterr().err
+
+
+def test_pet_overlay_matching_cut_returns_cropped_pet(tmp_path, monkeypatch) -> None:
+    cut = np.full((2, 3, 4), 100.0, dtype=np.float32)
+    dicom = np.zeros((4, 6, 8), dtype=np.float32)
+    dicom[0:2, 0:3, 0:4] = 100.0
+    pet_full = np.arange(4 * 6 * 8, dtype=np.float32).reshape(4, 6, 8)
+    monkeypatch.setattr(
+        visualize_segmentation,
+        "_load_volume_and_spacing",
+        lambda _path: (dicom, (1.0, 1.0, 1.0)),
+    )
+    monkeypatch.setattr(
+        visualize_segmentation,
+        "_load_pet_in_ct_space",
+        lambda *_a, **_k: pet_full,
+    )
+    pet = visualize_segmentation._pet_overlay_matching_cut_ct(
+        cut,
+        dicom_path=tmp_path / "ct",
+        pet_path=tmp_path / "pet",
+        status="success; organ_cut=z[0:2],y[0:3],x[0:4]",
+    )
+    assert pet is not None
+    np.testing.assert_array_equal(pet, pet_full[0:2, 0:3, 0:4])
 
 
 def test_row_from_log_prefers_success_mask_over_discard_rows(tmp_path):
@@ -43,6 +217,19 @@ def test_row_from_log_prefers_success_mask_over_discard_rows(tmp_path):
     row = _row_from_log(log, "TCGA-17-Z013")
     assert row["status"] == "success"
     assert row["mask_path"] == "/tmp/mask.nii.gz"
+
+
+def test_fallback_mask_path_uses_segm_rslt_bak(tmp_path, monkeypatch):
+    from scripts.visualize_segmentation import _fallback_mask_path
+
+    monkeypatch.chdir(tmp_path)
+    bak_dir = tmp_path / "segm_rslt_bak"
+    bak_dir.mkdir()
+    mask = bak_dir / "TCGA-17-Z056.nii.gz"
+    mask.write_bytes(b"mask")
+    found = _fallback_mask_path("TCGA-17-Z056", log_path=tmp_path / "segm_rslt" / "segmentation_log.csv")
+    assert found is not None
+    assert found.resolve() == mask.resolve()
 
 
 def test_mpr_indices_use_mask_center():

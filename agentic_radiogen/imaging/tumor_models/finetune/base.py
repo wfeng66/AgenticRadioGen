@@ -42,6 +42,10 @@ class FineTuneConfig:
     freeze_epochs: int = 10
     # Train-time patch augmentations (flips / 90° rot / mild intensity).
     augm: bool = False
+    # Skip fine-tuning; evaluate the eval holdout only (forces mode=evl).
+    no_tune: bool = False
+    # Persist / reuse train–eval case IDs (default: <work_dir>/split.json).
+    split_log: Path | None = None
     extra: dict[str, str] = field(default_factory=dict)
 
 

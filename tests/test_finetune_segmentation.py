@@ -38,6 +38,69 @@ def _write_nifti(path: Path, arr: np.ndarray) -> None:
 def test_normalize_model_aliases() -> None:
     assert normalize_model_name("nnunet") == "nnunet_msd_lung"
     assert normalize_model_name("task998") == "nnunet_task998_lungct"
+
+
+def test_ensure_pretrained_nnunet_downloads_task006_when_missing(
+    tmp_path, monkeypatch
+) -> None:
+    """Catalog resolve must fetch Zenodo Task006 when local weights are absent."""
+    from agentic_radiogen.imaging.tumor_models.finetune import resolve as resolve_mod
+
+    trainer = tmp_path / "trainer"
+    fold = trainer / "fold_0"
+    fold.mkdir(parents=True)
+    ckpt = fold / "model_final_checkpoint.model"
+    ckpt.write_bytes(b"fake-nnunet-ckpt")
+    (trainer / "plans.pkl").write_bytes(b"fake")
+
+    calls: dict[str, object] = {}
+
+    def fake_ensure(*, verbose=True, allow_download=True, force=False):
+        calls["allow_download"] = allow_download
+        calls["force"] = force
+        assert allow_download is True
+        return trainer
+
+    monkeypatch.setattr(
+        "agentic_radiogen.imaging.tumor_models.nnunet_lung.ensure_nnunet_msd_lung",
+        fake_ensure,
+    )
+    # Avoid pristine torch.load checks on our tiny fake file.
+    monkeypatch.setattr(
+        resolve_mod,
+        "ensure_pristine_catalog_checkpoint",
+        lambda path, verbose=True: Path(path),
+    )
+
+    out = resolve_mod.resolve_catalog_pretrained(
+        FineTuneConfig(
+            model="nnunet",
+            dataset="ntcia",
+            data_path=tmp_path,
+            out_ckpt=tmp_path / "out.pt",
+            allow_download=True,
+        ),
+        verbose=False,
+    )
+    assert out == ckpt
+    assert calls.get("allow_download") is True
+
+
+def test_resolve_train_init_falls_back_when_in_ckpt_missing(tmp_path) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.resolve import (
+        resolve_train_init_checkpoint,
+    )
+
+    catalog = tmp_path / "catalog.model"
+    catalog.write_bytes(b"x")
+    cfg = FineTuneConfig(
+        model="nnunet",
+        dataset="ntcia",
+        data_path=tmp_path,
+        out_ckpt=tmp_path / "out.pt",
+        in_ckpt=tmp_path / "missing_ft.pt",
+    )
+    assert resolve_train_init_checkpoint(cfg, catalog=catalog) == catalog
     assert normalize_model_name("vista3d") == "monai_vista3d"
 
 
@@ -596,6 +659,31 @@ def test_split_evl_holds_out_20pct() -> None:
     assert {c.case_id for c in train}.isdisjoint({c.case_id for c in evl})
 
 
+def test_split_log_persists_and_reuses(tmp_path) -> None:
+    cases = [
+        CasePair(str(i), Path(f"{i}.nii.gz"), Path(f"{i}_l.nii.gz")) for i in range(10)
+    ]
+    split_log = tmp_path / "split.json"
+    train1, evl1 = split_for_mode(
+        cases, mode="evl", val_frac=0.2, seed=0, split_log=split_log, dataset="toy"
+    )
+    assert split_log.is_file()
+    # Different seed must NOT reshuffle when the log exists.
+    train2, evl2 = split_for_mode(
+        cases, mode="evl", val_frac=0.2, seed=999, split_log=split_log, dataset="toy"
+    )
+    assert [c.case_id for c in train1] == [c.case_id for c in train2]
+    assert [c.case_id for c in evl1] == [c.case_id for c in evl2]
+
+
+def test_binary_seg_metrics_includes_f1() -> None:
+    mask = np.zeros((8, 8, 8), dtype=bool)
+    mask[2:6, 2:6, 2:6] = True
+    m = binary_seg_metrics(mask, mask, spacing_zyx=(1.0, 1.0, 1.0), compute_surface=False)
+    assert m["f1"] == pytest.approx(1.0, abs=1e-5)
+    assert m["f1"] == pytest.approx(m["dice"], abs=1e-5)
+
+
 def test_binary_seg_metrics_perfect() -> None:
     mask = np.zeros((8, 8, 8), dtype=bool)
     mask[2:6, 2:6, 2:6] = True
@@ -724,6 +812,8 @@ def test_cli_freeze_and_augm_defaults() -> None:
     )
     assert args.freeze == 10
     assert args.augm is False
+    assert args.no_tune is False
+    assert args.split_log is None
     args2 = p.parse_args(
         [
             "--model",
@@ -735,10 +825,15 @@ def test_cli_freeze_and_augm_defaults() -> None:
             "--freeze",
             "0",
             "--augm",
+            "--no-tune",
+            "--split-log",
+            "outputs/split.json",
         ]
     )
     assert args2.freeze == 0
     assert args2.augm is True
+    assert args2.no_tune is True
+    assert args2.split_log == Path("outputs/split.json")
 
 
 def test_binary_seg_metrics_shift_has_surface_error() -> None:

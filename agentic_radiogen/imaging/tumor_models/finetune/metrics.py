@@ -15,6 +15,7 @@ import numpy as np
 _LOG_KEYS = (
     "loss",
     "dice",
+    "f1",
     "iou",
     "precision",
     "recall",
@@ -60,14 +61,14 @@ def binary_seg_metrics(
     # Empty GT patches: do NOT score Dice=1 (that inflated "baseline" when
     # center crops missed the nodule). Skip via NaN in epoch means.
     if vt <= 0 and vp <= 0:
-        dice = iou = precision = recall = f2 = float("nan")
+        dice = iou = precision = recall = f1 = f2 = float("nan")
         specificity = 1.0
         accuracy = 1.0
         rvd_signed = 0.0
         rvd = 0.0
         vol_sim = 1.0
     elif vt <= 0 and vp > 0:
-        dice = iou = precision = recall = f2 = 0.0
+        dice = iou = precision = recall = f1 = f2 = 0.0
         specificity = (tn + eps) / (tn + fp + eps)
         accuracy = (tp + tn + eps) / (tp + tn + fp + fn + eps)
         rvd_signed = float("nan")
@@ -80,6 +81,8 @@ def binary_seg_metrics(
         recall = (tp + eps) / (tp + fn + eps)
         specificity = (tn + eps) / (tn + fp + eps)
         accuracy = (tp + tn + eps) / (tp + tn + fp + fn + eps)
+        # Binary voxel F1 == Dice; keep an explicit key for logs / reports.
+        f1 = (2.0 * precision * recall + eps) / (precision + recall + eps)
         f2 = (5.0 * tp + eps) / (5.0 * tp + 4.0 * fn + fp + eps)
         rvd_signed = (vp - vt) / vt
         rvd = abs(rvd_signed)
@@ -87,6 +90,7 @@ def binary_seg_metrics(
 
     out: dict[str, float] = {
         "dice": float(dice),
+        "f1": float(f1),
         "iou": float(iou),
         "jaccard": float(iou),
         "precision": float(precision),
@@ -173,6 +177,7 @@ def average_metrics(rows: list[dict[str, float]]) -> dict[str, float]:
     if not rows:
         return {
             "dice": 0.0,
+            "f1": 0.0,
             "iou": 0.0,
             "precision": 0.0,
             "recall": 0.0,

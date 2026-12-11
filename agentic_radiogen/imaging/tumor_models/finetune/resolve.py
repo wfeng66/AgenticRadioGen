@@ -93,12 +93,19 @@ def resolve_train_init_checkpoint(
     """Weights used to *start fine-tuning* (catalog by default).
 
     ``--in-ckpt`` continues from a prior fine-tune; baseline still uses ``catalog``.
+    Missing ``--in-ckpt`` paths fall back to the catalog weights (which may have
+    just been auto-downloaded, e.g. Task006_Lung).
     """
     if cfg.in_ckpt is None:
         return catalog
     path = Path(cfg.in_ckpt).expanduser().resolve()
     if not path.exists():
-        raise FileNotFoundError(f"--in-ckpt not found: {path}")
+        log(
+            f"[finetune] --in-ckpt not found ({path}); "
+            f"falling back to catalog weights → {catalog}",
+            enabled=verbose,
+        )
+        return catalog
     if path == Path(catalog).resolve():
         return catalog
     if _looks_like_catalog_tree(path) and path.name.endswith(_PRISTINE_SUFFIX):
@@ -223,15 +230,37 @@ def _ensure_pretrained(
 ) -> Path:
     if spec.runner == "nnunet":
         from agentic_radiogen.imaging.tumor_models.nnunet_lung import (
+            download_url,
             ensure_nnunet_msd_lung,
         )
 
+        log(
+            f"[finetune] Resolving nnU-Net MSD lung weights "
+            f"(Task006_Lung / Zenodo #4003545); "
+            f"auto-download={'on' if allow_download else 'off'}",
+            enabled=verbose,
+        )
         trainer = ensure_nnunet_msd_lung(
             allow_download=allow_download, verbose=verbose
         )
         ckpt = _find_nnunet_checkpoint(trainer)
+        if ckpt is None and allow_download:
+            log(
+                f"[finetune] No fold checkpoint under {trainer}; "
+                "re-downloading Task006_Lung from Zenodo…",
+                enabled=verbose,
+            )
+            trainer = ensure_nnunet_msd_lung(
+                allow_download=True, verbose=verbose, force=True
+            )
+            ckpt = _find_nnunet_checkpoint(trainer)
         if ckpt is None:
-            raise FileNotFoundError(f"No nnU-Net checkpoint under {trainer}")
+            raise FileNotFoundError(
+                f"No nnU-Net checkpoint under {trainer}. "
+                "Expected fold_0/model_final_checkpoint.model from Task006_Lung. "
+                f"Download URL: {download_url()}"
+            )
+        log(f"[finetune] Using nnU-Net catalog checkpoint → {ckpt}", enabled=verbose)
         return ckpt
 
     if spec.runner == "nnunet_task998":
