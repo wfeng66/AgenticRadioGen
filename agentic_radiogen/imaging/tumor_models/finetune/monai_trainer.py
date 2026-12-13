@@ -37,10 +37,16 @@ class MonaiFineTuneTrainer:
         catalog = resolve_catalog_pretrained(cfg)
         train_init = resolve_train_init_checkpoint(cfg, catalog=catalog)
         assert_out_ckpt_safe(cfg.out_ckpt, catalog)
+        from agentic_radiogen.imaging.tumor_models.finetune.resolve import (
+            normalize_model_name,
+        )
+
+        model_id = normalize_model_name(cfg.model)
+        backend = "monai_vista3d" if model_id == "monai_vista3d" else self.name
         return run_torch_finetune(
             cfg,
             cases,
             pretrained=catalog,
             train_init=train_init,
-            backend_name=self.name,
+            backend_name=backend,
         )

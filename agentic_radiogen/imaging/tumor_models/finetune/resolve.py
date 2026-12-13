@@ -28,6 +28,8 @@ MODEL_ALIASES: dict[str, str] = {
     "nnunet_autopet": "nnunet_autopet",
     "autopet": "nnunet_autopet",
     "vista3d": "monai_vista3d",
+    "vista_3d": "monai_vista3d",
+    "vista3d_monai": "monai_vista3d",
     "monai_vista3d": "monai_vista3d",
     "swin_unetr": "monai_swin_unetr_ssl",
     "monai_swin_unetr_ssl": "monai_swin_unetr_ssl",
@@ -298,6 +300,12 @@ def _ensure_pretrained(
             ensure_monai_vista3d,
         )
 
+        log(
+            "[finetune] Resolving MONAI VISTA-3D weights "
+            f"(HuggingFace MONAI/vista3d); "
+            f"auto-download={'on' if allow_download else 'off'}",
+            enabled=verbose,
+        )
         bundle = ensure_monai_vista3d(
             allow_download=allow_download, verbose=verbose
         )
@@ -308,8 +316,12 @@ def _ensure_pretrained(
         ):
             hit = bundle / rel
             if hit.is_file():
+                log(f"[finetune] Using VISTA-3D catalog checkpoint → {hit}", enabled=verbose)
                 return hit
-        raise FileNotFoundError(f"No VISTA-3D weights under {bundle}")
+        raise FileNotFoundError(
+            f"No VISTA-3D weights under {bundle}. Expected models/model.pt "
+            "(auto-download MONAI/vista3d unless --no-download)."
+        )
 
     if spec.model_id == "monai_swin_unetr_ssl":
         return _ensure_hf_weight(
@@ -424,6 +436,8 @@ def list_finetune_models() -> list[str]:
         "nnunet_autopet",
         "monai_vista3d",
         "vista3d",
+        "vista-3d",
+        "vista_3d",
         "monai_swin_unetr_ssl",
         "swin_unetr",
         "stu_net",

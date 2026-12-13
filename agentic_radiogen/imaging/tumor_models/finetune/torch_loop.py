@@ -291,6 +291,7 @@ def run_torch_finetune(
         f"[finetune] baseline_weights={catalog} | train_init={init_path}",
         enabled=True,
     )
+    model_id = str(cfg.model or "").strip().lower().replace("-", "_")
     if backend_l in {"nnunet", "nnunetv1", "nnunet-v1"}:
         from agentic_radiogen.imaging.tumor_models.finetune.nnunet_weights import (
             load_nnunet_v1_network,
@@ -305,6 +306,26 @@ def run_torch_finetune(
         log(
             f"[finetune] nnU-Net patch_size={patch_size} "
             f"(native Generic_UNet; catalog baseline)",
+            enabled=True,
+        )
+    elif model_id in {"monai_vista3d", "vista3d", "vista_3d"}:
+        from agentic_radiogen.imaging.tumor_models.finetune.vista3d_weights import (
+            load_vista3d_for_finetune,
+        )
+
+        if monai is None:
+            raise RuntimeError(
+                "MONAI is required for VISTA-3D fine-tune. Install with:\n"
+                "  pip install 'monai[nibabel]'"
+            )
+        model, net_meta = load_vista3d_for_finetune(
+            catalog, device=device, verbose=True
+        )
+        patch_size = tuple(net_meta.get("patch_size") or (128, 128, 128))
+        intensity = None
+        log(
+            f"[finetune] VISTA-3D patch_size={patch_size} "
+            f"(native vista3d132; class_id={net_meta.get('class_id')})",
             enabled=True,
         )
     else:
@@ -354,6 +375,8 @@ def run_torch_finetune(
     out.parent.mkdir(parents=True, exist_ok=True)
     pred_mask_dir = work / "pred_masks"
 
+    is_vista = model_id in {"monai_vista3d", "vista3d", "vista_3d"}
+
     if no_tune:
         if not eval_cases or eval_loader_fg is None:
             raise RuntimeError(
@@ -364,7 +387,12 @@ def run_torch_finetune(
                 f"[finetune] --no-tune: evaluating weights from {init_path}",
                 enabled=True,
             )
-            soft_load(model, init_path, map_location=device)
+            model = _reload_finetune_weights(
+                model,
+                init_path,
+                device=device,
+                is_vista=is_vista,
+            )
         else:
             log(
                 f"[finetune] --no-tune: evaluating catalog weights {catalog}",
@@ -525,7 +553,12 @@ def run_torch_finetune(
             f"[finetune] Loading train_init for fine-tune (after catalog baseline) → {init_path}",
             enabled=True,
         )
-        soft_load(model, init_path, map_location=device)
+        model = _reload_finetune_weights(
+            model,
+            init_path,
+            device=device,
+            is_vista=is_vista,
+        )
 
     # Fine-tune defaults: low LR + weight decay so pretrained weights are not wiped.
     lr = float(cfg.lr)
@@ -660,7 +693,12 @@ def run_torch_finetune(
     final_both: dict[str, dict[str, float]] | None = None
     if mode == "evl" and eval_loader_fg is not None and eval_cases and out.is_file():
         # Reload best checkpoint (may be catalog baseline if FT never improved).
-        soft_load(model, out, map_location=device)
+        model = _reload_finetune_weights(
+            model,
+            out,
+            device=device,
+            is_vista=is_vista,
+        )
         log(
             "[finetune] Running dual final_test on best ckpt: "
             "fg_centered + full_volume (saving pred masks)…",
@@ -1156,6 +1194,19 @@ class _TorchDiceCELoss:
         return ce + dice
 
 
+def _reload_finetune_weights(model, ckpt_path: Path, *, device, is_vista: bool):
+    """Reload FT / agentic weights; VISTA uses native loader, else soft_load."""
+    if is_vista:
+        from agentic_radiogen.imaging.tumor_models.finetune.vista3d_weights import (
+            load_vista3d_for_finetune,
+        )
+
+        model, _ = load_vista3d_for_finetune(ckpt_path, device=device, verbose=True)
+        return model
+    soft_load(model, ckpt_path, map_location=device)
+    return model
+
+
 def soft_load(model, ckpt_path: Path, *, map_location) -> None:
     import torch
 
@@ -1273,7 +1324,7 @@ def set_encoder_trainable(model, *, trainable: bool) -> int:
 
 
 def _encoder_modules(model) -> list[Any]:
-    """Return encoder submodules for nnU-Net Generic_UNet or MONAI UNet."""
+    """Return encoder submodules for nnU-Net Generic_UNet, VISTA-3D, or MONAI UNet."""
     mods: list[Any] = []
     # nnU-Net v1 Generic_UNet
     ctx = getattr(model, "conv_blocks_context", None)
@@ -1283,6 +1334,15 @@ def _encoder_modules(model) -> list[Any]:
         if td is not None:
             mods.extend(list(td))
         return mods
+    # VISTA-3D wrapper: freeze image encoder, keep class/point heads trainable.
+    vista = getattr(model, "vista", None)
+    if vista is not None:
+        enc = getattr(vista, "image_encoder", None)
+        if enc is not None:
+            return [enc]
+    enc = getattr(model, "image_encoder", None)
+    if enc is not None:
+        return [enc]
     # MONAI UNet: Sequential of Down…Bottom…Up… — freeze the down path.
     seq = getattr(model, "model", None)
     if seq is not None and hasattr(seq, "__len__") and len(seq) >= 2:

@@ -74,13 +74,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         default=None,
         help=(
-            "Model to fine-tune (e.g. nnunet, nnunet_msd_lung, monai_vista3d, "
-            "monai_swin_unetr_ssl). Catalog pretrained weights are resolved "
-            "automatically; for nnunet/nnunet_msd_lung that means Task006_Lung "
-            "(Medical Segmentation Decathlon, Zenodo #4003545) under "
-            "data_cache/seg_models/nnunet_msd_lung/, downloaded on first use "
-            "unless --no-download. Use --in-ckpt only to continue a prior "
-            "fine-tune (baseline still uses the catalog download)."
+            "Model to fine-tune (e.g. nnunet, nnunet_msd_lung, vista3d / "
+            "vista-3d / monai_vista3d, monai_swin_unetr_ssl). Catalog pretrained "
+            "weights are resolved automatically: nnunet → Task006_Lung "
+            "(Zenodo #4003545); vista3d → HuggingFace MONAI/vista3d bundle "
+            "under data_cache/seg_models/monai_vista3d/. Same datasets / "
+            "--mode / --no-tune / freeze / augm logic for all models. "
+            "Use --in-ckpt only to continue a prior fine-tune (baseline still "
+            "uses the catalog download). Pass --no-download to disable fetches."
         ),
     )
     p.add_argument(

@@ -38,6 +38,10 @@ def _write_nifti(path: Path, arr: np.ndarray) -> None:
 def test_normalize_model_aliases() -> None:
     assert normalize_model_name("nnunet") == "nnunet_msd_lung"
     assert normalize_model_name("task998") == "nnunet_task998_lungct"
+    assert normalize_model_name("vista3d") == "monai_vista3d"
+    assert normalize_model_name("vista-3d") == "monai_vista3d"
+    assert normalize_model_name("vista_3d") == "monai_vista3d"
+    assert normalize_model_name("monai_vista3d") == "monai_vista3d"
 
 
 def test_ensure_pretrained_nnunet_downloads_task006_when_missing(
@@ -101,7 +105,6 @@ def test_resolve_train_init_falls_back_when_in_ckpt_missing(tmp_path) -> None:
         in_ckpt=tmp_path / "missing_ft.pt",
     )
     assert resolve_train_init_checkpoint(cfg, catalog=catalog) == catalog
-    assert normalize_model_name("vista3d") == "monai_vista3d"
 
 
 def test_trainer_backend_for_nnunet() -> None:
@@ -110,9 +113,25 @@ def test_trainer_backend_for_nnunet() -> None:
     assert get_trainer("nnunet").name == "nnunet"
 
 
+def test_trainer_backend_for_vista3d() -> None:
+    spec = resolve_spec("vista-3d")
+    assert spec.model_id == "monai_vista3d"
+    assert trainer_backend(spec) == "monai"
+    assert get_trainer("vista3d").name == "monai"
+
+
 def test_trainer_backend_for_swin() -> None:
     spec = resolve_spec("monai_swin_unetr_ssl")
     assert trainer_backend(spec) == "monai"
+
+
+def test_vista3d_listed_for_finetune() -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.resolve import list_finetune_models
+
+    names = list_finetune_models()
+    assert "vista3d" in names
+    assert "vista-3d" in names
+    assert "monai_vista3d" in names
 
 
 def test_discover_flat_pairs(tmp_path: Path) -> None:
