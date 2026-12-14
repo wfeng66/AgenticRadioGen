@@ -703,6 +703,29 @@ def test_binary_seg_metrics_includes_f1() -> None:
     assert m["f1"] == pytest.approx(m["dice"], abs=1e-5)
 
 
+def test_binary_seg_metrics_zero_overlap_f1_matches_dice() -> None:
+    """Regression: eps-harmonic F1 used to score ~1 when TP=0 but FP,FN>0."""
+    gt = np.zeros((8, 8, 8), dtype=bool)
+    pred = np.zeros((8, 8, 8), dtype=bool)
+    gt[1:3, 1:3, 1:3] = True
+    pred[5:7, 5:7, 5:7] = True  # disjoint blob
+    m = binary_seg_metrics(pred, gt, spacing_zyx=(1.0, 1.0, 1.0), compute_surface=False)
+    assert m["dice"] < 0.01
+    assert m["f1"] == pytest.approx(m["dice"], abs=1e-12)
+    assert m["precision"] == pytest.approx(0.0, abs=1e-12)
+    assert m["recall"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_binary_seg_metrics_empty_pred_f1_matches_dice() -> None:
+    gt = np.zeros((8, 8, 8), dtype=bool)
+    gt[2:5, 2:5, 2:5] = True
+    pred = np.zeros_like(gt)
+    m = binary_seg_metrics(pred, gt, spacing_zyx=(1.0, 1.0, 1.0), compute_surface=False)
+    assert m["dice"] < 0.01
+    assert m["f1"] == pytest.approx(m["dice"], abs=1e-12)
+    assert m["precision"] == pytest.approx(0.0, abs=1e-12)
+
+
 def test_binary_seg_metrics_perfect() -> None:
     mask = np.zeros((8, 8, 8), dtype=bool)
     mask[2:6, 2:6, 2:6] = True

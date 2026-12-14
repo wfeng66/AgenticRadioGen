@@ -75,14 +75,20 @@ def binary_seg_metrics(
         rvd = float("nan")
         vol_sim = float("nan")
     else:
+        # Soften only the shared Dice/F1 denominator — never harmonic-mean
+        # eps-inflated P/R (that made zero-overlap cases score F1≈1).
         dice = (2.0 * tp + eps) / (2.0 * tp + fp + fn + eps)
         iou = (tp + eps) / (tp + fp + fn + eps)
-        precision = (tp + eps) / (tp + fp + eps)
-        recall = (tp + eps) / (tp + fn + eps)
+        # Empty prediction → precision 0 (not 1 via eps/eps).
+        if tp + fp <= 0:
+            precision = 0.0
+        else:
+            precision = tp / (tp + fp)
+        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
         specificity = (tn + eps) / (tn + fp + eps)
         accuracy = (tp + tn + eps) / (tp + tn + fp + fn + eps)
-        # Binary voxel F1 == Dice; keep an explicit key for logs / reports.
-        f1 = (2.0 * precision * recall + eps) / (precision + recall + eps)
+        # Binary voxel F1 is identical to Dice; keep an explicit key for logs.
+        f1 = dice
         f2 = (5.0 * tp + eps) / (5.0 * tp + 4.0 * fn + fp + eps)
         rvd_signed = (vp - vt) / vt
         rvd = abs(rvd_signed)
