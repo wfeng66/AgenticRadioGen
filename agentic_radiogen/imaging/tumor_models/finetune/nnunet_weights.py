@@ -155,12 +155,18 @@ def load_nnunet_v1_network(
     patch = stage_cfg.get("patch_size")
     patch_zyx = _as_zyx_patch(patch)
     intensity = _ct_intensity_from_plans(plans)
+    from agentic_radiogen.imaging.ct_preprocess import (
+        target_spacing_from_nnunet_plans,
+    )
+
+    target_spacing = target_spacing_from_nnunet_plans(plans)
     meta: dict[str, Any] = {
         "plans_path": str(plans_path),
         "stage": stage,
         "patch_size": patch_zyx,
         "num_classes": num_classes,
         "intensity": intensity,
+        "target_spacing_zyx": target_spacing,
         "loaded_frac": frac,
     }
     network = network.to(device)
@@ -230,16 +236,6 @@ def _ct_intensity_from_plans(plans: dict) -> dict[str, float] | None:
 
 def normalize_ct_volume(vol, intensity: dict[str, float] | None):
     """Clip + z-score like nnU-Net CT preprocessing when stats are available."""
-    import numpy as np
+    from agentic_radiogen.imaging.ct_preprocess import normalize_nnunet_ct
 
-    x = np.asarray(vol, dtype=np.float32)
-    if intensity is None:
-        mu = float(x.mean())
-        sd = float(x.std())
-        return x - mu if sd < 1e-6 else (x - mu) / sd
-    low, high = intensity["p_low"], intensity["p_high"]
-    x = np.clip(x, low, high)
-    mu, sd = intensity["mean"], intensity["std"]
-    if sd is None or abs(sd) < 1e-6:
-        return x - float(mu)
-    return (x - float(mu)) / float(sd)
+    return normalize_nnunet_ct(vol, intensity)

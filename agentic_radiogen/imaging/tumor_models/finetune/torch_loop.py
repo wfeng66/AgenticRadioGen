@@ -286,6 +286,7 @@ def run_torch_finetune(
 
     patch_size = _PATCH
     intensity = None
+    net_meta: dict[str, Any] = {}
     backend_l = str(backend_name).lower()
     log(
         f"[finetune] baseline_weights={catalog} | train_init={init_path}",
@@ -305,6 +306,7 @@ def run_torch_finetune(
         intensity = net_meta.get("intensity")
         log(
             f"[finetune] nnU-Net patch_size={patch_size} "
+            f"target_spacing={net_meta.get('target_spacing_zyx')} "
             f"(native Generic_UNet; catalog baseline)",
             enabled=True,
         )
@@ -325,6 +327,7 @@ def run_torch_finetune(
         intensity = None
         log(
             f"[finetune] VISTA-3D patch_size={patch_size} "
+            f"target_spacing={net_meta.get('target_spacing_zyx')} "
             f"(native vista3d132; class_id={net_meta.get('class_id')})",
             enabled=True,
         )
@@ -347,6 +350,21 @@ def run_torch_finetune(
         ).to(device)
         soft_load(model, catalog, map_location=device)
 
+    from agentic_radiogen.imaging.ct_preprocess import spec_from_finetune_meta
+
+    preprocess_spec = spec_from_finetune_meta(
+        model_id=model_id if model_id else backend_l,
+        intensity=intensity if intensity is not None else net_meta.get("intensity"),
+        target_spacing_zyx=net_meta.get("target_spacing_zyx"),
+    )
+    log(
+        f"[finetune] CT preprocess scheme={preprocess_spec.scheme} "
+        f"target_spacing={preprocess_spec.target_spacing_zyx} "
+        f"crop_fg={preprocess_spec.crop_foreground} "
+        "(aligned with agentic catalog / bundle)",
+        enabled=True,
+    )
+
     loss_fn = _build_dice_ce_loss(monai)
 
     # Dual holdout protocols: FG-centered patch + full-volume sliding window.
@@ -358,6 +376,7 @@ def run_torch_finetune(
                 patch_size=patch_size,
                 training=False,
                 intensity=intensity,
+                preprocess_spec=preprocess_spec,
                 fg_oversample=1.0,
                 augm=False,
             ),
@@ -412,6 +431,7 @@ def run_torch_finetune(
                 device=device,
                 patch_size=patch_size,
                 intensity=intensity,
+                preprocess_spec=preprocess_spec,
                 pred_mask_dir=pred_mask_dir,
             ),
         }
@@ -479,6 +499,7 @@ def run_torch_finetune(
             patch_size=patch_size,
             training=True,
             intensity=intensity,
+            preprocess_spec=preprocess_spec,
             fg_oversample=0.67,
             augm=use_augm,
         ),
@@ -501,6 +522,7 @@ def run_torch_finetune(
                 device=device,
                 patch_size=patch_size,
                 intensity=intensity,
+                preprocess_spec=preprocess_spec,
             ),
         }
         baseline = baseline_both["fg_centered"]
@@ -713,6 +735,7 @@ def run_torch_finetune(
                 device=device,
                 patch_size=patch_size,
                 intensity=intensity,
+                preprocess_spec=preprocess_spec,
                 pred_mask_dir=pred_mask_dir,
             ),
         }
@@ -894,20 +917,31 @@ def evaluate_full_volume(
     device,
     patch_size: tuple[int, int, int],
     intensity: dict[str, float] | None = None,
+    preprocess_spec=None,
     overlap: float = 0.5,
     pred_mask_dir: Path | None = None,
 ) -> dict[str, float]:
     """Whole-scan metrics via sliding-window inference (nnU-Net-style).
 
     When ``pred_mask_dir`` is set, write each case's binary prediction as
-    ``<pred_mask_dir>/<case_id>.nii.gz`` for later inspection.
+    ``<pred_mask_dir>/<case_id>.nii.gz`` for later inspection (original grid).
     """
     import torch
 
-    from agentic_radiogen.imaging.tumor_models.finetune.lidc_idri import _save_nifti
-    from agentic_radiogen.imaging.tumor_models.finetune.nnunet_weights import (
-        normalize_ct_volume,
+    from agentic_radiogen.imaging.ct_preprocess import (
+        CTPreprocessSpec,
+        pred_to_original_grid,
+        preprocess_ct_volume,
+        spec_from_finetune_meta,
     )
+    from agentic_radiogen.imaging.tumor_models.finetune.lidc_idri import _save_nifti
+
+    if preprocess_spec is None:
+        preprocess_spec = (
+            CTPreprocessSpec(scheme="nnunet", intensity=intensity)
+            if intensity is not None
+            else spec_from_finetune_meta(model_id="zscore", intensity=None)
+        )
 
     model.eval()
     losses: list[float] = []
@@ -917,18 +951,24 @@ def evaluate_full_volume(
         Path(pred_mask_dir).mkdir(parents=True, exist_ok=True)
     with torch.no_grad():
         for case in cases:
-            image, spacing = _load_nifti_with_spacing(case.image)
-            label, _ = _load_nifti_with_spacing(case.label)
-            if label.shape != image.shape:
+            image_raw, spacing_raw = _load_nifti_with_spacing(case.image)
+            label_raw, _ = _load_nifti_with_spacing(case.label)
+            if label_raw.shape != image_raw.shape:
                 raise ValueError(
                     f"Shape mismatch for {case.case_id}: "
-                    f"image {image.shape} vs label {label.shape}"
+                    f"image {image_raw.shape} vs label {label_raw.shape}"
                 )
-            label = (label > 0).astype(np.float32)
-            if intensity is not None:
-                image = normalize_ct_volume(image, intensity)
-            else:
-                image = _zscore(image)
+            pp = preprocess_ct_volume(
+                image_raw,
+                spacing_raw,
+                preprocess_spec,
+                label=label_raw,
+            )
+            image = pp.image
+            label = pp.label if pp.label is not None else (label_raw > 0).astype(
+                np.float32
+            )
+            spacing = pp.spacing_zyx
 
             x = torch.from_numpy(image[None, None]).float().to(device)
             y = torch.from_numpy(label[None, None]).float().to(device)
@@ -948,13 +988,15 @@ def evaluate_full_volume(
             )
             metric_rows.append(row)
             if pred_mask_dir is not None:
-                pred = (
+                pred_model = (
                     torch.argmax(logits, dim=1).detach().cpu().numpy()[0] > 0
                 ).astype(np.uint8)
-                # Restore original spatial size if sliding-window padded.
-                pred = pred[: label.shape[0], : label.shape[1], : label.shape[2]]
+                pred_model = pred_model[
+                    : label.shape[0], : label.shape[1], : label.shape[2]
+                ]
+                pred = pred_to_original_grid(pred_model, pp)
                 out_path = Path(pred_mask_dir) / f"{case.case_id}.nii.gz"
-                _save_nifti(out_path, pred, spacing_zyx=spacing)
+                _save_nifti(out_path, pred, spacing_zyx=spacing_raw)
                 pred_index.append(
                     {
                         "case_id": case.case_id,
@@ -964,6 +1006,8 @@ def evaluate_full_volume(
                         "iou": row.get("iou"),
                         "pred_voxels": row.get("pred_voxels"),
                         "gt_voxels": row.get("gt_voxels"),
+                        "preprocess": pp.scheme,
+                        "model_spacing_zyx": list(spacing),
                     }
                 )
             del x, y, logits
@@ -1425,15 +1469,31 @@ class NiftiSegDataset:
         patch_size: tuple[int, int, int],
         training: bool = True,
         intensity: dict[str, float] | None = None,
+        preprocess_spec=None,
         fg_oversample: float = 0.67,
         augm: bool = False,
     ) -> None:
+        from agentic_radiogen.imaging.ct_preprocess import (
+            CTPreprocessSpec,
+            spec_from_finetune_meta,
+        )
+
         self.cases = cases
         self.patch_size = patch_size
         self.training = training
         self.intensity = intensity
         self.fg_oversample = float(fg_oversample)
         self.augm = bool(augm)
+        if preprocess_spec is not None:
+            self.preprocess_spec = preprocess_spec
+        elif intensity is not None:
+            self.preprocess_spec = CTPreprocessSpec(
+                scheme="nnunet", intensity=intensity
+            )
+        else:
+            self.preprocess_spec = spec_from_finetune_meta(
+                model_id="zscore", intensity=None
+            )
 
     def __len__(self) -> int:
         return len(self.cases)
@@ -1441,9 +1501,7 @@ class NiftiSegDataset:
     def __getitem__(self, idx: int) -> dict[str, Any]:
         import torch
 
-        from agentic_radiogen.imaging.tumor_models.finetune.nnunet_weights import (
-            normalize_ct_volume,
-        )
+        from agentic_radiogen.imaging.ct_preprocess import preprocess_ct_volume
 
         case = self.cases[idx]
         image, spacing = _load_nifti_with_spacing(case.image)
@@ -1453,11 +1511,16 @@ class NiftiSegDataset:
                 f"Shape mismatch for {case.case_id}: "
                 f"image {image.shape} vs label {label.shape}"
             )
-        label = (label > 0).astype(np.float32)
-        if self.intensity is not None:
-            image = normalize_ct_volume(image, self.intensity)
-        else:
-            image = _zscore(image)
+        pp = preprocess_ct_volume(
+            image, spacing, self.preprocess_spec, label=label
+        )
+        image = pp.image
+        label = (
+            pp.label
+            if pp.label is not None
+            else (label > 0).astype(np.float32)
+        )
+        spacing = pp.spacing_zyx
         image_t, label_t = _crop_or_pad(
             image,
             label,

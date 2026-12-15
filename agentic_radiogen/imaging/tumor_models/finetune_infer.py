@@ -128,9 +128,9 @@ def run_seg_checkpoint_mask(
     verbose: bool = True,
 ) -> tuple[np.ndarray, str, str]:
     """Return ``(mask, backend_label, model_id)`` from a fine-tuned checkpoint."""
-    del spacing_zyx  # reserved for future resampling; volumes are already zyx
     path = resolve_local_path(ckpt_path)
     blob = load_checkpoint_blob(path)
+    spacing = tuple(float(v) for v in (spacing_zyx or (1.0, 1.0, 1.0)))
 
     if is_agentic_finetune_blob(blob):
         arch_ckpt, model_id, backend = resolve_arch_checkpoint(
@@ -159,14 +159,26 @@ def run_seg_checkpoint_mask(
     if backend in {"nnunet", "nnunetv1", "nnunet-v1"}:
         mask = _predict_nnunet(
             volume,
+            spacing_zyx=spacing,
             arch_ckpt=arch_ckpt,
             state=state,
             device=torch_device,
             verbose=verbose,
         )
-    elif backend in {"monai", "monai_vista3d", "monai_bundle"}:
+    elif "vista" in str(model_id).lower() or backend in {"monai_vista3d"}:
+        mask = _predict_vista(
+            volume,
+            spacing_zyx=spacing,
+            arch_ckpt=arch_ckpt,
+            state=state,
+            model_id=model_id,
+            device=torch_device,
+            verbose=verbose,
+        )
+    elif backend in {"monai", "monai_bundle"}:
         mask = _predict_monai_unet(
             volume,
+            spacing_zyx=spacing,
             arch_ckpt=arch_ckpt,
             state=state,
             device=torch_device,
@@ -175,7 +187,7 @@ def run_seg_checkpoint_mask(
     else:
         raise ValueError(
             f"Unsupported fine-tune backend '{backend}' in --seg-ckpt. "
-            "Supported: nnunet, monai."
+            "Supported: nnunet, monai, vista3d."
         )
 
     label = f"finetune:{path.name}"
@@ -185,14 +197,19 @@ def run_seg_checkpoint_mask(
 def _predict_nnunet(
     volume: np.ndarray,
     *,
+    spacing_zyx: tuple[float, float, float],
     arch_ckpt: Path,
     state: dict[str, Any],
     device,
     verbose: bool,
 ) -> np.ndarray:
+    from agentic_radiogen.imaging.ct_preprocess import (
+        pred_to_original_grid,
+        preprocess_ct_volume,
+        spec_from_finetune_meta,
+    )
     from agentic_radiogen.imaging.tumor_models.finetune.nnunet_weights import (
         load_nnunet_v1_network,
-        normalize_ct_volume,
     )
     from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
         sliding_window_inference,
@@ -217,22 +234,84 @@ def _predict_nnunet(
 
     model.eval()
     patch_size = tuple(meta.get("patch_size") or (80, 192, 160))
-    intensity = meta.get("intensity")
-    image = normalize_ct_volume(np.asarray(volume, dtype=np.float32), intensity)
-    x = torch.from_numpy(image[None, None]).float().to(device)
+    spec = spec_from_finetune_meta(
+        model_id="nnunet_msd_lung",
+        intensity=meta.get("intensity"),
+        target_spacing_zyx=meta.get("target_spacing_zyx"),
+    )
+    pp = preprocess_ct_volume(volume, spacing_zyx, spec)
+    x = torch.from_numpy(pp.image[None, None]).float().to(device)
     with torch.no_grad():
         logits = sliding_window_inference(
             model, x, patch_size=patch_size, overlap=0.5
         )
         if isinstance(logits, (list, tuple)):
             logits = logits[0]
-        pred = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(bool)
-    return pred
+        pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
+    return pred_to_original_grid(pred_model, pp).astype(bool)
+
+
+def _predict_vista(
+    volume: np.ndarray,
+    *,
+    spacing_zyx: tuple[float, float, float],
+    arch_ckpt: Path,
+    state: dict[str, Any],
+    model_id: str,
+    device,
+    verbose: bool,
+) -> np.ndarray:
+    from agentic_radiogen.imaging.ct_preprocess import (
+        pred_to_original_grid,
+        preprocess_ct_volume,
+        spec_from_finetune_meta,
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
+        sliding_window_inference,
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.vista3d_weights import (
+        load_vista3d_for_finetune,
+    )
+
+    import torch
+
+    # Prefer loading via native helper when arch_ckpt is usable; else rebuild + state.
+    try:
+        model, meta = load_vista3d_for_finetune(
+            arch_ckpt, device=device, verbose=verbose
+        )
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        log(
+            f"[seg-ckpt] VISTA fine-tuned load "
+            f"missing={len(missing)} unexpected={len(unexpected)}",
+            enabled=verbose,
+        )
+    except Exception:
+        model, meta = load_vista3d_for_finetune(
+            arch_ckpt, device=device, verbose=verbose
+        )
+    model.eval()
+    patch_size = tuple(meta.get("patch_size") or (128, 128, 128))
+    spec = spec_from_finetune_meta(
+        model_id=model_id or "monai_vista3d",
+        target_spacing_zyx=meta.get("target_spacing_zyx"),
+    )
+    pp = preprocess_ct_volume(volume, spacing_zyx, spec)
+    x = torch.from_numpy(pp.image[None, None]).float().to(device)
+    with torch.no_grad():
+        logits = sliding_window_inference(
+            model, x, patch_size=patch_size, overlap=0.5
+        )
+        if isinstance(logits, (list, tuple)):
+            logits = logits[0]
+        pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
+    return pred_to_original_grid(pred_model, pp).astype(bool)
 
 
 def _predict_monai_unet(
     volume: np.ndarray,
     *,
+    spacing_zyx: tuple[float, float, float],
     arch_ckpt: Path,
     state: dict[str, Any],
     device,
@@ -242,6 +321,11 @@ def _predict_monai_unet(
     import torch
     from monai.networks.nets import UNet
 
+    from agentic_radiogen.imaging.ct_preprocess import (
+        pred_to_original_grid,
+        preprocess_ct_volume,
+        spec_from_finetune_meta,
+    )
     from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
         sliding_window_inference,
     )
@@ -263,19 +347,14 @@ def _predict_monai_unet(
         enabled=verbose,
     )
     model.eval()
-    image = np.asarray(volume, dtype=np.float32)
-    mu = float(image.mean())
-    sd = float(image.std())
-    if sd > 1e-6:
-        image = (image - mu) / sd
-    else:
-        image = image - mu
-    x = torch.from_numpy(image[None, None]).float().to(device)
+    spec = spec_from_finetune_meta(model_id="zscore")
+    pp = preprocess_ct_volume(volume, spacing_zyx, spec)
+    x = torch.from_numpy(pp.image[None, None]).float().to(device)
     with torch.no_grad():
         logits = sliding_window_inference(
             model, x, patch_size=(96, 96, 96), overlap=0.5
         )
         if isinstance(logits, (list, tuple)):
             logits = logits[0]
-        pred = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(bool)
-    return pred
+        pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
+    return pred_to_original_grid(pred_model, pp).astype(bool)

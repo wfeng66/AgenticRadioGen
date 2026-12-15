@@ -61,10 +61,19 @@ def load_vista3d_for_finetune(
         _load_state_into_module(inner, ckpt_path, map_location="cpu", verbose=verbose)
         model = _Vista3dBinarySeg(inner, class_id=class_index).to(device)
 
+    from agentic_radiogen.imaging.ct_preprocess import (
+        VISTA_HU_MAX,
+        VISTA_HU_MIN,
+        VISTA_RESAMPLE_SPACING_ZYX,
+    )
+
     meta = {
         "patch_size": _VISTA_PATCH,
         "class_id": class_index,
         "architecture": "vista3d132",
+        "target_spacing_zyx": VISTA_RESAMPLE_SPACING_ZYX,
+        "vista_hu_range": (VISTA_HU_MIN, VISTA_HU_MAX),
+        "intensity": None,
     }
     log(
         f"[finetune] VISTA-3D native network loaded "
