@@ -200,6 +200,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Torch device (default: cuda).",
     )
     p.add_argument(
+        "--cut-ratio",
+        type=float,
+        default=0.35,
+        help=(
+            "Organ FOV cut threshold (default: 0.35), same as the live pipeline. "
+            "Crops to the TotalSegmentator disease organ (+10 px) when air / "
+            "organ-voxel fraction is below this, or series metadata is not a "
+            "focused disease-site CT. Applied before model-specific preprocess."
+        ),
+    )
+    p.add_argument(
+        "--no-organ-cut",
+        action="store_true",
+        help="Disable organ FOV crop; feed the full cached CT FOV to the model.",
+    )
+    p.add_argument(
         "--no-download",
         action="store_true",
         help=(
@@ -272,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
         augm=bool(args.augm),
         no_tune=bool(args.no_tune),
         split_log=args.split_log,
+        organ_cut=not bool(args.no_organ_cut),
+        cut_ratio=float(args.cut_ratio),
     )
     result = run_finetune(cfg)
     payload = {

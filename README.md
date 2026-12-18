@@ -131,6 +131,40 @@ warns and still fuses via DICOM geometry. Use `--no-auto-pet` to skip
 lookup/download and view CT only. If TCIA has no PT series for the CT study,
 or PET alignment fails, the viewer reports that and continues with CT.
 
+## Compare predicted and ground-truth masks
+
+The comparison viewer discovers patient IDs from predicted `.nii.gz` masks and
+matches ground-truth NIfTI names or directories. It looks up CT DICOM series
+only for the patient currently being viewed, selects the series matching the
+reference volume geometry, then resamples both masks onto its physical grid.
+If a sibling `image.nii.gz` matches the CT voxel data but its physical
+origin/orientation metadata differs, the viewer aligns the masks by voxel index
+and displays a red warning:
+
+```bash
+python scripts/visualize_mask_comparison.py \
+  --series-path path/to/ct_dicom \
+  --gt-path path/to/ground_truth \
+  --mask-path path/to/predicted_masks \
+  --viz-size median
+```
+
+Use `--viz-size small`, `median` (default), or `big` to select the window size.
+Each case shows axial, coronal, and sagittal slices selected at the greatest
+ground-truth/prediction overlap, alongside 3D mask surfaces. In 2D, yellow is
+ground-truth-only, blue is prediction-only, and green is overlap. The 3D view
+uses the same colors, with GT-only voxels as a yellow wireframe and the
+prediction surface translucent so overlap remains visible. Per-patient GT,
+prediction, and overlap voxel counts and Dice score appear above the views.
+Scroll over a slice
+to move through that plane; use `1`/`2`/`3` then Up/Down to navigate the
+selected plane. Press Space or Enter (or `n`) for the next patient, `p` for the
+previous patient, or `q` to quit. Cases with missing or ambiguous
+patient matches are reported; masks without one unique ground-truth match are
+skipped, while a missing or ambiguous CT lookup is shown for that patient.
+Uncertain NIfTI geometry or masks that fall outside the CT field of view are
+called out in red below the active views.
+
 ---
 
 ## Quick start (demo, no download)

@@ -275,6 +275,17 @@ def run_torch_finetune(
 
     freeze_epochs = max(0, int(getattr(cfg, "freeze_epochs", 10) or 0))
     use_augm = bool(getattr(cfg, "augm", False))
+    organ_cut = bool(getattr(cfg, "organ_cut", True))
+    cut_ratio = float(getattr(cfg, "cut_ratio", 0.35) or 0.35)
+    from agentic_radiogen.imaging.organ_fov import prepare_organ_fov_cache
+
+    prepare_organ_fov_cache(
+        cases,
+        dataset=str(cfg.dataset or ""),
+        cut_ratio=cut_ratio,
+        enabled=organ_cut,
+        verbose=True,
+    )
     log(
         f"[finetune] backend={backend_name} mode={mode} "
         f"{'no_tune=1 ' if no_tune else ''}"
@@ -377,6 +388,7 @@ def run_torch_finetune(
                 training=False,
                 intensity=intensity,
                 preprocess_spec=preprocess_spec,
+                organ_cut=organ_cut,
                 fg_oversample=1.0,
                 augm=False,
             ),
@@ -432,6 +444,7 @@ def run_torch_finetune(
                 patch_size=patch_size,
                 intensity=intensity,
                 preprocess_spec=preprocess_spec,
+                organ_cut=organ_cut,
                 pred_mask_dir=pred_mask_dir,
             ),
         }
@@ -500,6 +513,7 @@ def run_torch_finetune(
             training=True,
             intensity=intensity,
             preprocess_spec=preprocess_spec,
+            organ_cut=organ_cut,
             fg_oversample=0.67,
             augm=use_augm,
         ),
@@ -523,6 +537,7 @@ def run_torch_finetune(
                 patch_size=patch_size,
                 intensity=intensity,
                 preprocess_spec=preprocess_spec,
+                organ_cut=organ_cut,
             ),
         }
         baseline = baseline_both["fg_centered"]
@@ -736,6 +751,7 @@ def run_torch_finetune(
                 patch_size=patch_size,
                 intensity=intensity,
                 preprocess_spec=preprocess_spec,
+                organ_cut=organ_cut,
                 pred_mask_dir=pred_mask_dir,
             ),
         }
@@ -918,6 +934,7 @@ def evaluate_full_volume(
     patch_size: tuple[int, int, int],
     intensity: dict[str, float] | None = None,
     preprocess_spec=None,
+    organ_cut: bool = True,
     overlap: float = 0.5,
     pred_mask_dir: Path | None = None,
 ) -> dict[str, float]:
@@ -958,11 +975,21 @@ def evaluate_full_volume(
                     f"Shape mismatch for {case.case_id}: "
                     f"image {image_raw.shape} vs label {label_raw.shape}"
                 )
+            from agentic_radiogen.imaging.organ_fov import (
+                apply_organ_fov_cut,
+                restore_pred_to_full_fov,
+            )
+
+            image_cut, label_cut, cut_rec = apply_organ_fov_cut(
+                case, image_raw, label_raw, enabled=organ_cut
+            )
+            if label_cut is None:
+                label_cut = label_raw
             pp = preprocess_ct_volume(
-                image_raw,
+                image_cut,
                 spacing_raw,
                 preprocess_spec,
-                label=label_raw,
+                label=label_cut,
             )
             image = pp.image
             label = pp.label if pp.label is not None else (label_raw > 0).astype(
@@ -995,6 +1022,9 @@ def evaluate_full_volume(
                     : label.shape[0], : label.shape[1], : label.shape[2]
                 ]
                 pred = pred_to_original_grid(pred_model, pp)
+                pred = restore_pred_to_full_fov(
+                    pred, cut_rec, tuple(int(v) for v in image_raw.shape)
+                )
                 out_path = Path(pred_mask_dir) / f"{case.case_id}.nii.gz"
                 _save_nifti(out_path, pred, spacing_zyx=spacing_raw)
                 pred_index.append(
@@ -1470,6 +1500,7 @@ class NiftiSegDataset:
         training: bool = True,
         intensity: dict[str, float] | None = None,
         preprocess_spec=None,
+        organ_cut: bool = True,
         fg_oversample: float = 0.67,
         augm: bool = False,
     ) -> None:
@@ -1484,6 +1515,7 @@ class NiftiSegDataset:
         self.intensity = intensity
         self.fg_oversample = float(fg_oversample)
         self.augm = bool(augm)
+        self.organ_cut = bool(organ_cut)
         if preprocess_spec is not None:
             self.preprocess_spec = preprocess_spec
         elif intensity is not None:
@@ -1511,6 +1543,13 @@ class NiftiSegDataset:
                 f"Shape mismatch for {case.case_id}: "
                 f"image {image.shape} vs label {label.shape}"
             )
+        from agentic_radiogen.imaging.organ_fov import apply_organ_fov_cut
+
+        image, label_cut, _ = apply_organ_fov_cut(
+            case, image, label, enabled=self.organ_cut
+        )
+        if label_cut is not None:
+            label = label_cut
         pp = preprocess_ct_volume(
             image, spacing, self.preprocess_spec, label=label
         )

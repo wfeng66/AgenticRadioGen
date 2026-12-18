@@ -46,6 +46,9 @@ class FineTuneConfig:
     no_tune: bool = False
     # Persist / reuse train–eval case IDs (default: <work_dir>/split.json).
     split_log: Path | None = None
+    # Organ FOV crop before model preprocess (same as live --cut-ratio).
+    organ_cut: bool = True
+    cut_ratio: float = 0.35
     extra: dict[str, str] = field(default_factory=dict)
 
 

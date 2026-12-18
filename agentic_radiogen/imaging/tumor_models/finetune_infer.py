@@ -239,7 +239,16 @@ def _predict_nnunet(
         intensity=meta.get("intensity"),
         target_spacing_zyx=meta.get("target_spacing_zyx"),
     )
-    pp = preprocess_ct_volume(volume, spacing_zyx, spec)
+    from agentic_radiogen.imaging.organ_fov import (
+        decide_and_cut_volume,
+        restore_pred_to_full_fov,
+    )
+
+    full_shape = tuple(int(v) for v in np.asarray(volume).shape)
+    volume_cut, cut_rec = decide_and_cut_volume(
+        volume, spacing_zyx, dataset="nsclc", enabled=True
+    )
+    pp = preprocess_ct_volume(volume_cut, spacing_zyx, spec)
     x = torch.from_numpy(pp.image[None, None]).float().to(device)
     with torch.no_grad():
         logits = sliding_window_inference(
@@ -248,7 +257,8 @@ def _predict_nnunet(
         if isinstance(logits, (list, tuple)):
             logits = logits[0]
         pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
-    return pred_to_original_grid(pred_model, pp).astype(bool)
+    pred = pred_to_original_grid(pred_model, pp)
+    return restore_pred_to_full_fov(pred, cut_rec, full_shape).astype(bool)
 
 
 def _predict_vista(
@@ -296,7 +306,16 @@ def _predict_vista(
         model_id=model_id or "monai_vista3d",
         target_spacing_zyx=meta.get("target_spacing_zyx"),
     )
-    pp = preprocess_ct_volume(volume, spacing_zyx, spec)
+    from agentic_radiogen.imaging.organ_fov import (
+        decide_and_cut_volume,
+        restore_pred_to_full_fov,
+    )
+
+    full_shape = tuple(int(v) for v in np.asarray(volume).shape)
+    volume_cut, cut_rec = decide_and_cut_volume(
+        volume, spacing_zyx, dataset="nsclc", enabled=True
+    )
+    pp = preprocess_ct_volume(volume_cut, spacing_zyx, spec)
     x = torch.from_numpy(pp.image[None, None]).float().to(device)
     with torch.no_grad():
         logits = sliding_window_inference(
@@ -305,7 +324,8 @@ def _predict_vista(
         if isinstance(logits, (list, tuple)):
             logits = logits[0]
         pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
-    return pred_to_original_grid(pred_model, pp).astype(bool)
+    pred = pred_to_original_grid(pred_model, pp)
+    return restore_pred_to_full_fov(pred, cut_rec, full_shape).astype(bool)
 
 
 def _predict_monai_unet(
@@ -348,7 +368,16 @@ def _predict_monai_unet(
     )
     model.eval()
     spec = spec_from_finetune_meta(model_id="zscore")
-    pp = preprocess_ct_volume(volume, spacing_zyx, spec)
+    from agentic_radiogen.imaging.organ_fov import (
+        decide_and_cut_volume,
+        restore_pred_to_full_fov,
+    )
+
+    full_shape = tuple(int(v) for v in np.asarray(volume).shape)
+    volume_cut, cut_rec = decide_and_cut_volume(
+        volume, spacing_zyx, dataset="nsclc", enabled=True
+    )
+    pp = preprocess_ct_volume(volume_cut, spacing_zyx, spec)
     x = torch.from_numpy(pp.image[None, None]).float().to(device)
     with torch.no_grad():
         logits = sliding_window_inference(
@@ -357,4 +386,5 @@ def _predict_monai_unet(
         if isinstance(logits, (list, tuple)):
             logits = logits[0]
         pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
-    return pred_to_original_grid(pred_model, pp).astype(bool)
+    pred = pred_to_original_grid(pred_model, pp)
+    return restore_pred_to_full_fov(pred, cut_rec, full_shape).astype(bool)
