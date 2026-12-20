@@ -237,6 +237,7 @@ def run_torch_finetune(
             "epochs": int(cfg.epochs),
             "freeze_epochs": int(getattr(cfg, "freeze_epochs", 10) or 0),
             "augm": bool(getattr(cfg, "augm", False)),
+            "lora_rank": getattr(cfg, "lora_rank", None),
             "split_log": str(split_log) if mode == "evl" else None,
             "pretrained_catalog": str(catalog),
             "train_init": str(init_path),
@@ -423,6 +424,7 @@ def run_torch_finetune(
                 init_path,
                 device=device,
                 is_vista=is_vista,
+                lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
             )
         else:
             log(
@@ -595,6 +597,28 @@ def run_torch_finetune(
             init_path,
             device=device,
             is_vista=is_vista,
+            lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
+        )
+
+    lora_rank = int(getattr(cfg, "lora_rank", 0) or 0)
+    if lora_rank > 0:
+        from agentic_radiogen.imaging.tumor_models.finetune.lora import (
+            apply_lora,
+            count_lora_modules,
+            mark_only_lora_trainable,
+        )
+
+        if count_lora_modules(model) == 0:
+            apply_lora(model, lora_rank)
+        else:
+            mark_only_lora_trainable(model)
+        n_lora = sum(p.numel() for n, p in model.named_parameters() if "lora_" in n)
+        n_all = sum(p.numel() for p in model.parameters())
+        log(
+            f"[finetune] LoRA enabled rank={lora_rank}: "
+            f"trainable={n_lora} / {n_all} params "
+            f"({100.0 * n_lora / max(n_all, 1):.2f}%); backbone frozen",
+            enabled=True,
         )
 
     # Fine-tune defaults: low LR + weight decay so pretrained weights are not wiped.
@@ -619,7 +643,14 @@ def run_torch_finetune(
         )
 
     encoder_frozen = False
-    if freeze_epochs > 0:
+    if lora_rank > 0:
+        freeze_epochs = 0
+        log(
+            "[finetune] --lora: skip encoder freeze schedule "
+            "(adapters train; pretrained Conv/Linear stay frozen)",
+            enabled=True,
+        )
+    elif freeze_epochs > 0:
         n_frozen = set_encoder_trainable(model, trainable=False)
         encoder_frozen = True
         log(
@@ -735,6 +766,7 @@ def run_torch_finetune(
             out,
             device=device,
             is_vista=is_vista,
+            lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
         )
         log(
             "[finetune] Running dual final_test on best ckpt: "
@@ -1268,15 +1300,94 @@ class _TorchDiceCELoss:
         return ce + dice
 
 
-def _reload_finetune_weights(model, ckpt_path: Path, *, device, is_vista: bool):
+def _peek_lora_rank(ckpt_path: Path) -> int:
+    import torch
+
+    try:
+        blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    except TypeError:
+        blob = torch.load(str(ckpt_path), map_location="cpu")
+    except Exception:
+        return 0
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import (
+        is_lora_checkpoint,
+        lora_rank_from_checkpoint,
+    )
+
+    rank = lora_rank_from_checkpoint(blob)
+    if rank > 0:
+        return rank
+    return 1 if is_lora_checkpoint(blob) else 0
+
+
+def _ckpt_has_lora(ckpt_path: Path) -> bool:
+    import torch
+
+    try:
+        blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    except TypeError:
+        blob = torch.load(str(ckpt_path), map_location="cpu")
+    except Exception:
+        return False
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import is_lora_checkpoint
+
+    return bool(is_lora_checkpoint(blob))
+
+
+def _ensure_lora_wrap(model, rank: int):
+    if int(rank) < 1:
+        return model
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import (
+        apply_lora,
+        count_lora_modules,
+        mark_only_lora_trainable,
+    )
+
+    if count_lora_modules(model) == 0:
+        apply_lora(model, int(rank))
+    else:
+        mark_only_lora_trainable(model)
+    return model
+
+
+def _reload_finetune_weights(
+    model, ckpt_path: Path, *, device, is_vista: bool, lora_rank: int = 0
+):
     """Reload FT / agentic weights; VISTA uses native loader, else soft_load."""
+    ckpt_rank = _peek_lora_rank(ckpt_path)
+    if int(lora_rank) > 0 and ckpt_rank > 0 and int(lora_rank) != ckpt_rank:
+        log(
+            f"[finetune] WARNING: --lora {lora_rank} but checkpoint rank={ckpt_rank}; "
+            f"keeping checkpoint adapters (r={ckpt_rank})",
+            enabled=True,
+        )
     if is_vista:
         from agentic_radiogen.imaging.tumor_models.finetune.vista3d_weights import (
             load_vista3d_for_finetune,
         )
 
-        model, _ = load_vista3d_for_finetune(ckpt_path, device=device, verbose=True)
+        # LoRA dumps change key names (*.conv.weight); build net then wrap, then load.
+        model, _ = load_vista3d_for_finetune(
+            ckpt_path,
+            device=device,
+            verbose=True,
+            load_weights=not bool(ckpt_rank),
+        )
+        if ckpt_rank:
+            model = _ensure_lora_wrap(model, ckpt_rank)
+            soft_load(model, ckpt_path, map_location=device)
         return model
+    if ckpt_rank:
+        model = _ensure_lora_wrap(model, ckpt_rank)
+    elif not _ckpt_has_lora(ckpt_path):
+        from agentic_radiogen.imaging.tumor_models.finetune.lora import (
+            count_lora_modules,
+            zero_lora_delta,
+        )
+
+        if count_lora_modules(model) > 0:
+            # Best ckpt may still be the unwrapped catalog baseline.
+            zero_lora_delta(model)
     soft_load(model, ckpt_path, map_location=device)
     return model
 
@@ -1311,14 +1422,27 @@ def soft_load(model, ckpt_path: Path, *, map_location) -> None:
         nk = k[len("module.") :] if k.startswith("module.") else k
         cleaned[nk] = v
     model_sd = model.state_dict()
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import (
+        count_lora_modules,
+        remap_unwrapped_keys,
+        zero_lora_delta,
+    )
+
+    ckpt_is_lora = any("lora_" in str(k) for k in cleaned)
+    if count_lora_modules(model) > 0 and not ckpt_is_lora:
+        cleaned = remap_unwrapped_keys(cleaned, model_sd)
+        zero_lora_delta(model)
     shape_ok = {
         k: v
         for k, v in cleaned.items()
         if k in model_sd and tuple(model_sd[k].shape) == tuple(v.shape)
     }
     missing, unexpected = model.load_state_dict(cleaned, strict=False)
-    n_model = len(model_sd)
-    n_matched = len(shape_ok)
+    # LoRA adapters are absent from catalog / full-FT dumps; do not count them
+    # as a backbone mismatch when restoring unwrapped weights.
+    count_keys = [k for k in model_sd if not (not ckpt_is_lora and "lora_" in str(k))]
+    n_model = len(count_keys) if count_keys else len(model_sd)
+    n_matched = sum(1 for k in shape_ok if k in set(count_keys))
     frac = float(n_matched) / float(max(n_model, 1))
     log(
         f"[finetune] Soft-loaded {ckpt_path} into {type(model).__name__}: "
@@ -1350,6 +1474,17 @@ def _save_ckpt(
 ) -> None:
     import torch
 
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import (
+        count_lora_modules,
+        lora_rank_from_model,
+    )
+
+    wrapped = count_lora_modules(model) > 0
+    lora_rank = (
+        (int(getattr(cfg, "lora_rank", 0) or 0) or lora_rank_from_model(model))
+        if wrapped
+        else None
+    )
     torch.save(
         {
             "model": cfg.model,
@@ -1358,6 +1493,7 @@ def _save_ckpt(
             "backend": backend_name,
             "epoch": epoch,
             "state_dict": model.state_dict(),
+            "lora_rank": lora_rank,
             "pretrained": str(pretrained),
             "train_metrics": train_metrics,
             "eval_metrics": eval_metrics,

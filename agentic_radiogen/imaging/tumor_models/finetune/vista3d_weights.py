@@ -35,6 +35,7 @@ def load_vista3d_for_finetune(
     device,
     verbose: bool = True,
     class_id: int | None = None,
+    load_weights: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Build ``vista3d132``, load catalog / FT weights, wrap for binary DiceCE.
 
@@ -52,13 +53,19 @@ def load_vista3d_for_finetune(
     class_index = int(class_id if class_id is not None else vista3d_class_id())
 
     # Agentic fine-tune dumps store the wrapper ``vista.*`` state_dict.
-    if _is_agentic_vista_ckpt(ckpt_path):
+    if _is_agentic_vista_ckpt(ckpt_path) or not load_weights:
         model = _Vista3dBinarySeg(vista3d132(in_channels=1), class_id=class_index)
-        _load_state_into_module(model, ckpt_path, map_location=device, verbose=verbose)
+        if load_weights:
+            _load_state_into_module(
+                model, ckpt_path, map_location=device, verbose=verbose
+            )
         model = model.to(device)
     else:
         inner = vista3d132(in_channels=1)
-        _load_state_into_module(inner, ckpt_path, map_location="cpu", verbose=verbose)
+        if load_weights:
+            _load_state_into_module(
+                inner, ckpt_path, map_location="cpu", verbose=verbose
+            )
         model = _Vista3dBinarySeg(inner, class_id=class_index).to(device)
 
     from agentic_radiogen.imaging.ct_preprocess import (

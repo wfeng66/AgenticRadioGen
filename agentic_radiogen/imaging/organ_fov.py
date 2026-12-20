@@ -89,6 +89,15 @@ def meta_texts_for_case(image_path: Path, case_id: str) -> list[str]:
     return texts
 
 
+def totalsegmentator_available() -> bool:
+    try:
+        import totalsegmentator  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
 def prepare_organ_fov_cache(
     cases: Sequence[Any],
     *,
@@ -102,27 +111,75 @@ def prepare_organ_fov_cache(
     if not enabled:
         log("[finetune] organ FOV cut disabled (--no-organ-cut)", enabled=verbose)
         return stats
+    if not totalsegmentator_available():
+        raise RuntimeError(
+            "Organ FOV cut requires TotalSegmentator in this Python env "
+            "(pip install totalsegmentator). "
+            "Or rerun with --no-organ-cut to train on the full cached FOV."
+        )
     organs = organ_keywords_for_dataset(dataset)
+    n_cases = len(list(cases)) if not hasattr(cases, "__len__") else len(cases)
     log(
         f"[finetune] organ FOV cut: organs={list(organs)} cut_ratio={float(cut_ratio):g} "
         f"margin={DEFAULT_CUT_MARGIN_PX}px (TotalSegmentator; cached per case)",
         enabled=verbose,
     )
-    for case in cases:
+    log(
+        f"[finetune] organ FOV cut starting for {n_cases} case(s). "
+        "First uncached case loads 5 TotalSegmentator models and can take several "
+        "minutes; later cases reuse weights. Per-case lines print below "
+        "(silence here means TS is still running that volume).",
+        enabled=verbose,
+    )
+    import time
+
+    t_all = time.perf_counter()
+    for i, case in enumerate(cases, start=1):
         stats["n"] += 1
+        case_id = getattr(case, "case_id", "?")
+        cache = organ_cut_cache_dir(Path(case.image), str(case_id))
+        json_path = cache / _CUT_JSON
+        cached = json_path.is_file()
+        log(
+            f"[finetune] organ FOV {i}/{n_cases} {case_id}: "
+            f"{'reuse cache' if cached else 'compute (load CT + TotalSegmentator)'}",
+            enabled=verbose,
+        )
+        t0 = time.perf_counter()
         try:
             rec = ensure_organ_fov_cut(
                 case,
                 dataset=dataset,
                 cut_ratio=cut_ratio,
-                verbose=False,
+                verbose=verbose and not cached,
             )
+            dt = time.perf_counter() - t0
             if rec.should_cut:
                 stats["cut"] += 1
             else:
                 stats["keep"] += 1
+            log(
+                f"[finetune] organ FOV {i}/{n_cases} {case_id}: "
+                f"{'CUT' if rec.should_cut else 'KEEP'} in {dt:.1f}s",
+                enabled=verbose,
+            )
         except Exception as exc:
             stats["failed"] += 1
+            # Persist keep-full so DataLoader workers do not retry TotalSegmentator.
+            try:
+                cache = organ_cut_cache_dir(Path(case.image), case.case_id)
+                cache.mkdir(parents=True, exist_ok=True)
+                _write_cut_json(
+                    cache / _CUT_JSON,
+                    OrganFovCut(
+                        should_cut=False,
+                        bbox=None,
+                        reason=f"cut failed ({type(exc).__name__}: {exc}); keep full FOV",
+                    ),
+                    cut_ratio=float(cut_ratio),
+                )
+            except Exception:
+                pass
             log(
                 f"[finetune] organ FOV cut failed for {getattr(case, 'case_id', '?')}: "
                 f"{type(exc).__name__}: {exc} (keeping full FOV)",
@@ -130,7 +187,8 @@ def prepare_organ_fov_cache(
             )
     log(
         f"[finetune] organ FOV cut cache: n={stats['n']} cut={stats['cut']} "
-        f"keep_full={stats['keep']} failed={stats['failed']}",
+        f"keep_full={stats['keep']} failed={stats['failed']} "
+        f"elapsed={time.perf_counter() - t_all:.1f}s",
         enabled=verbose,
     )
     return stats
@@ -158,7 +216,15 @@ def ensure_organ_fov_cut(
         _load_nifti_with_spacing,
     )
 
+    if verbose:
+        log(f"[finetune] organ FOV {case.case_id}: loading {image_path}", enabled=True)
     image, spacing = _load_nifti_with_spacing(image_path)
+    if verbose:
+        log(
+            f"[finetune] organ FOV {case.case_id}: CT shape={tuple(image.shape)} "
+            f"spacing={tuple(round(float(s), 3) for s in spacing)}",
+            enabled=True,
+        )
     air = float(fraction_high_air_slices(image))
     organs = organ_keywords_for_dataset(dataset)
     meta = meta_texts_for_case(image_path, case.case_id)
@@ -217,7 +283,14 @@ def apply_organ_fov_cut(
     """Apply a cached (or newly computed) organ crop to image + label."""
     if not enabled:
         return image, label, None
-    rec = ensure_organ_fov_cut(case, verbose=False)
+    try:
+        rec = ensure_organ_fov_cut(case, verbose=False)
+    except Exception as exc:
+        rec = OrganFovCut(
+            should_cut=False,
+            bbox=None,
+            reason=f"cut failed ({type(exc).__name__}: {exc}); keep full FOV",
+        )
     image_c, label_c = rec.crop_arrays(image, label)
     return image_c, label_c, rec
 
@@ -341,15 +414,24 @@ def _load_or_run_organ_mask(
     from agentic_radiogen.imaging.segment import _totalsegmentator_mask
     from agentic_radiogen.imaging.tumor_models.finetune.lidc_idri import _save_nifti
 
+    import time
+
     log(
-        f"[finetune] TotalSegmentator organ mask → {mask_path}",
-        enabled=verbose,
+        f"[finetune] TotalSegmentator start (task=total, keep {list(organ_keywords)}) "
+        f"shape={tuple(image.shape)} → {mask_path}",
+        enabled=True,
     )
+    t0 = time.perf_counter()
     mask = _totalsegmentator_mask(
         np.asarray(image, dtype=np.float32),
         organ_keywords=organ_keywords,
         task="total",
         spacing_zyx=spacing,
+    )
+    log(
+        f"[finetune] TotalSegmentator done in {time.perf_counter() - t0:.1f}s "
+        f"lung_voxels={int(np.count_nonzero(mask))}",
+        enabled=True,
     )
     mask_b = np.asarray(mask).astype(bool)
     if mask_b.shape != image.shape:

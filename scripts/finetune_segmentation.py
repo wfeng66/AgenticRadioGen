@@ -17,6 +17,13 @@ python scripts/finetune_segmentation.py \\
   --out-ckpt outputs/finetune/nnunet_ntcia/best.pt \\
   --mode evl --epoch 50
 
+# LoRA fine-tune (rank 4) instead of updating every weight:
+python scripts/finetune_segmentation.py \\
+  --model nnunet --dataset ntcia \\
+  --data-path /mnt/i/Data/LungCancer/LIDC-IDRI/lidc_idri \\
+  --out-ckpt outputs/finetune/nnunet_ntcia_lora4/best.pt \\
+  --mode evl --epoch 50 --lora 4
+
 # ``--model nnunet`` auto-downloads Task006_Lung (Zenodo #4003545) into
 # data_cache/seg_models/nnunet_msd_lung/ on first use if weights are missing.
 
@@ -200,6 +207,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Torch device (default: cuda).",
     )
     p.add_argument(
+        "--lora",
+        type=int,
+        default=None,
+        metavar="R",
+        help=(
+            "LoRA fine-tune with rank R (e.g. --lora 4). Freezes pretrained "
+            "Conv/Linear weights and trains low-rank adapters only. "
+            "Omit for ordinary full fine-tune."
+        ),
+    )
+    p.add_argument(
         "--cut-ratio",
         type=float,
         default=0.35,
@@ -290,7 +308,10 @@ def main(argv: list[str] | None = None) -> int:
         split_log=args.split_log,
         organ_cut=not bool(args.no_organ_cut),
         cut_ratio=float(args.cut_ratio),
+        lora_rank=(int(args.lora) if args.lora is not None else None),
     )
+    if cfg.lora_rank is not None and int(cfg.lora_rank) < 1:
+        parser.error("--lora rank must be an integer >= 1")
     result = run_finetune(cfg)
     payload = {
         "out_ckpt": str(result.out_ckpt),

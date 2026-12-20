@@ -218,6 +218,9 @@ def _predict_nnunet(
     import torch
 
     model, meta = load_nnunet_v1_network(arch_ckpt, device=device, verbose=verbose)
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import apply_lora_if_needed
+
+    apply_lora_if_needed(model, state)
     missing, unexpected = model.load_state_dict(state, strict=False)
     n_model = len(model.state_dict())
     n_loaded = n_model - len(missing)
@@ -290,6 +293,11 @@ def _predict_vista(
         model, meta = load_vista3d_for_finetune(
             arch_ckpt, device=device, verbose=verbose
         )
+        from agentic_radiogen.imaging.tumor_models.finetune.lora import (
+            apply_lora_if_needed,
+        )
+
+        apply_lora_if_needed(model, state)
         missing, unexpected = model.load_state_dict(state, strict=False)
         log(
             f"[seg-ckpt] VISTA fine-tuned load "
@@ -358,6 +366,9 @@ def _predict_monai_unet(
         strides=(2, 2, 2, 2),
         num_res_units=2,
     ).to(device)
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import apply_lora_if_needed
+
+    apply_lora_if_needed(model, state)
     missing, unexpected = model.load_state_dict(state, strict=False)
     n_model = len(model.state_dict())
     n_loaded = n_model - len(missing)

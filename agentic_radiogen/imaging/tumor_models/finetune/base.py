@@ -49,6 +49,8 @@ class FineTuneConfig:
     # Organ FOV crop before model preprocess (same as live --cut-ratio).
     organ_cut: bool = True
     cut_ratio: float = 0.35
+    # LoRA rank; None / omitted = full fine-tune of unfrozen weights.
+    lora_rank: int | None = None
     extra: dict[str, str] = field(default_factory=dict)
 
 

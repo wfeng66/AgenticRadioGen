@@ -72,6 +72,18 @@ def test_finetune_config_organ_cut_defaults() -> None:
     assert cfg.cut_ratio == 0.35
 
 
+def test_prepare_organ_fov_requires_totalsegmentator(monkeypatch) -> None:
+    from agentic_radiogen.imaging import organ_fov
+
+    monkeypatch.setattr(organ_fov, "totalsegmentator_available", lambda: False)
+    try:
+        organ_fov.prepare_organ_fov_cache([], dataset="nsclc", enabled=True)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "totalsegmentator" in str(exc).lower()
+        assert "--no-organ-cut" in str(exc)
+
+
 def test_cli_cut_ratio_and_no_organ_cut() -> None:
     import importlib.util
 
