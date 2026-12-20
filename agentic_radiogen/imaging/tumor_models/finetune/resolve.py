@@ -35,6 +35,13 @@ MODEL_ALIASES: dict[str, str] = {
     "monai_swin_unetr_ssl": "monai_swin_unetr_ssl",
     "stu_net": "stu_net",
     "stunet": "stu_net",
+    "voxtell": "voxtell",
+    "vox_tell": "voxtell",
+    "voxtell_v1": "voxtell",
+    "biomedparse": "biomedparse_v2",
+    "biomedparse_v2": "biomedparse_v2",
+    "biomedparse2": "biomedparse_v2",
+    "biomed_parse": "biomedparse_v2",
 }
 
 
@@ -56,9 +63,21 @@ def trainer_backend(spec: TumorModelSpec) -> str:
     """Which fine-tune implementation to use for this catalog entry."""
     if spec.runner in {"nnunet", "nnunet_task998", "nnunet_autopet"}:
         return "nnunet"
-    if spec.runner in {"monai_vista3d", "monai_bundle", "fine_tune"}:
+    if spec.runner in {
+        "monai_vista3d",
+        "monai_bundle",
+        "fine_tune",
+        "voxtell",
+        "biomedparse_v2",
+    }:
         return "monai"
-    if spec.model_id in {"monai_swin_unetr_ssl", "stu_net", "monai_vista3d"}:
+    if spec.model_id in {
+        "monai_swin_unetr_ssl",
+        "stu_net",
+        "monai_vista3d",
+        "voxtell",
+        "biomedparse_v2",
+    }:
         return "monai"
     raise ValueError(
         f"Model '{spec.model_id}' (runner={spec.runner}) is not supported for "
@@ -339,6 +358,48 @@ def _ensure_pretrained(
             default_name="base_ep4k.model",
         )
 
+    if spec.model_id == "voxtell" or spec.runner == "voxtell":
+        from agentic_radiogen.imaging.tumor_models.voxtell import (
+            ensure_voxtell,
+            voxtell_checkpoint_path,
+        )
+
+        log(
+            "[finetune] Resolving VoxTell weights "
+            f"(HuggingFace mrokuss/VoxTell / voxtell_v1.1); "
+            f"auto-download={'on' if allow_download else 'off'}",
+            enabled=verbose,
+        )
+        model_dir = ensure_voxtell(allow_download=allow_download, verbose=verbose)
+        ckpt = voxtell_checkpoint_path(model_dir)
+        if ckpt is None:
+            raise FileNotFoundError(
+                f"No VoxTell checkpoint under {model_dir}. "
+                "Expected fold_0/checkpoint_final.pth"
+            )
+        log(f"[finetune] Using VoxTell catalog checkpoint → {ckpt}", enabled=verbose)
+        return ckpt
+
+    if spec.model_id == "biomedparse_v2" or spec.runner == "biomedparse_v2":
+        from agentic_radiogen.imaging.tumor_models.biomedparse_v2 import (
+            ensure_biomedparse_v2,
+        )
+
+        log(
+            "[finetune] Resolving BiomedParse v2 weights "
+            f"(HuggingFace microsoft/BiomedParse / biomedparse_v2.ckpt); "
+            f"auto-download={'on' if allow_download else 'off'}",
+            enabled=verbose,
+        )
+        _code, ckpt = ensure_biomedparse_v2(
+            allow_download=allow_download, verbose=verbose
+        )
+        log(
+            f"[finetune] Using BiomedParse v2 catalog checkpoint → {ckpt}",
+            enabled=verbose,
+        )
+        return ckpt
+
     raise ValueError(f"No pretrained resolver for model '{spec.model_id}'")
 
 
@@ -441,5 +502,11 @@ def list_finetune_models() -> list[str]:
         "monai_swin_unetr_ssl",
         "swin_unetr",
         "stu_net",
+        "voxtell",
+        "vox_tell",
+        "biomedparse",
+        "biomedparse_v2",
+        "biomedparse-v2",
+        "biomed_parse",
     }
     return sorted(ids)

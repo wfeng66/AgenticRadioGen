@@ -175,6 +175,24 @@ def run_seg_checkpoint_mask(
             device=torch_device,
             verbose=verbose,
         )
+    elif "voxtell" in str(model_id).lower() or backend in {"voxtell"}:
+        mask = _predict_voxtell(
+            volume,
+            spacing_zyx=spacing,
+            arch_ckpt=arch_ckpt,
+            state=state,
+            device=torch_device,
+            verbose=verbose,
+        )
+    elif "biomedparse" in str(model_id).lower() or backend in {"biomedparse_v2"}:
+        mask = _predict_biomedparse(
+            volume,
+            spacing_zyx=spacing,
+            arch_ckpt=arch_ckpt,
+            state=state,
+            device=torch_device,
+            verbose=verbose,
+        )
     elif backend in {"monai", "monai_bundle"}:
         mask = _predict_monai_unet(
             volume,
@@ -187,7 +205,7 @@ def run_seg_checkpoint_mask(
     else:
         raise ValueError(
             f"Unsupported fine-tune backend '{backend}' in --seg-ckpt. "
-            "Supported: nnunet, monai, vista3d."
+            "Supported: nnunet, monai, vista3d, voxtell, biomedparse_v2."
         )
 
     label = f"finetune:{path.name}"
@@ -314,6 +332,126 @@ def _predict_vista(
         model_id=model_id or "monai_vista3d",
         target_spacing_zyx=meta.get("target_spacing_zyx"),
     )
+    from agentic_radiogen.imaging.organ_fov import (
+        decide_and_cut_volume,
+        restore_pred_to_full_fov,
+    )
+
+    full_shape = tuple(int(v) for v in np.asarray(volume).shape)
+    volume_cut, cut_rec = decide_and_cut_volume(
+        volume, spacing_zyx, dataset="nsclc", enabled=True
+    )
+    pp = preprocess_ct_volume(volume_cut, spacing_zyx, spec)
+    x = torch.from_numpy(pp.image[None, None]).float().to(device)
+    with torch.no_grad():
+        logits = sliding_window_inference(
+            model, x, patch_size=patch_size, overlap=0.5
+        )
+        if isinstance(logits, (list, tuple)):
+            logits = logits[0]
+        pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
+    pred = pred_to_original_grid(pred_model, pp)
+    return restore_pred_to_full_fov(pred, cut_rec, full_shape).astype(bool)
+
+
+def _predict_voxtell(
+    volume: np.ndarray,
+    *,
+    spacing_zyx: tuple[float, float, float],
+    arch_ckpt: Path,
+    state: dict[str, Any],
+    device,
+    verbose: bool,
+) -> np.ndarray:
+    from agentic_radiogen.imaging.ct_preprocess import (
+        pred_to_original_grid,
+        preprocess_ct_volume,
+        spec_from_finetune_meta,
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
+        sliding_window_inference,
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.voxtell_weights import (
+        load_voxtell_for_finetune,
+    )
+
+    import torch
+
+    model, meta = load_voxtell_for_finetune(
+        arch_ckpt, device=device, verbose=verbose
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import apply_lora_if_needed
+
+    apply_lora_if_needed(model, state)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    log(
+        f"[seg-ckpt] VoxTell fine-tuned load "
+        f"missing={len(missing)} unexpected={len(unexpected)}",
+        enabled=verbose,
+    )
+    model.eval()
+    patch_size = tuple(meta.get("patch_size") or (192, 192, 192))
+    spec = spec_from_finetune_meta(model_id="voxtell")
+    from agentic_radiogen.imaging.organ_fov import (
+        decide_and_cut_volume,
+        restore_pred_to_full_fov,
+    )
+
+    full_shape = tuple(int(v) for v in np.asarray(volume).shape)
+    volume_cut, cut_rec = decide_and_cut_volume(
+        volume, spacing_zyx, dataset="nsclc", enabled=True
+    )
+    pp = preprocess_ct_volume(volume_cut, spacing_zyx, spec)
+    x = torch.from_numpy(pp.image[None, None]).float().to(device)
+    with torch.no_grad():
+        logits = sliding_window_inference(
+            model, x, patch_size=patch_size, overlap=0.5
+        )
+        if isinstance(logits, (list, tuple)):
+            logits = logits[0]
+        pred_model = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
+    pred = pred_to_original_grid(pred_model, pp)
+    return restore_pred_to_full_fov(pred, cut_rec, full_shape).astype(bool)
+
+
+def _predict_biomedparse(
+    volume: np.ndarray,
+    *,
+    spacing_zyx: tuple[float, float, float],
+    arch_ckpt: Path,
+    state: dict[str, Any],
+    device,
+    verbose: bool,
+) -> np.ndarray:
+    from agentic_radiogen.imaging.ct_preprocess import (
+        pred_to_original_grid,
+        preprocess_ct_volume,
+        spec_from_finetune_meta,
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.biomedparse_weights import (
+        load_biomedparse_for_finetune,
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
+        sliding_window_inference,
+    )
+
+    import torch
+
+    model, meta = load_biomedparse_for_finetune(
+        arch_ckpt, device=device, verbose=verbose
+    )
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import apply_lora_if_needed
+
+    apply_lora_if_needed(model, state)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    log(
+        f"[seg-ckpt] BiomedParse v2 fine-tuned load "
+        f"missing={len(missing)} unexpected={len(unexpected)}",
+        enabled=verbose,
+    )
+    model.eval()
+    patch_size = tuple(meta.get("patch_size") or (16, 512, 512))
+    spec = spec_from_finetune_meta(model_id="biomedparse_v2")
     from agentic_radiogen.imaging.organ_fov import (
         decide_and_cut_volume,
         restore_pred_to_full_fov,

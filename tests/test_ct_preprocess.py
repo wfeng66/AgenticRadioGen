@@ -24,6 +24,22 @@ def test_vista_spec_matches_bundle() -> None:
     assert spec.crop_foreground is True
 
 
+def test_voxtell_spec_zscore_and_crop() -> None:
+    spec = spec_from_finetune_meta(model_id="voxtell")
+    assert spec.scheme == "voxtell"
+    assert spec.target_spacing_zyx is None
+    assert spec.crop_foreground is True
+
+
+def test_biomedparse_spec_lung_window() -> None:
+    spec = spec_from_finetune_meta(model_id="biomedparse-v2")
+    assert spec.scheme == "biomedparse_v2"
+    image = np.array([-1000.0, -160.0, 590.0], dtype=np.float32)
+    pp = preprocess_ct_volume(image.reshape(1, 1, 3), (1.0, 1.0, 1.0), spec)
+    assert float(pp.image.min()) >= -1e-4
+    assert float(pp.image.max()) <= 255.0 + 1e-3
+
+
 def test_nnunet_spec_uses_intensity_and_spacing() -> None:
     intensity = {"mean": -100.0, "std": 50.0, "p_low": -1024.0, "p_high": 300.0}
     spacing = (1.25, 0.8, 0.8)

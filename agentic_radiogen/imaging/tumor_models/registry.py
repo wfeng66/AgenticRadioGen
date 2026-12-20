@@ -272,6 +272,44 @@ DEFAULT_MODELS: tuple[TumorModelSpec, ...] = (
         operational_type="fine_tune",
         direct_inference=False,
     ),
+    TumorModelSpec(
+        model_id="voxtell",
+        diseases=("lung", "nsclc", "luad", "lusc", "tumor", "*"),
+        modalities=("CT", "MR", "PT"),
+        runner="voxtell",
+        description=(
+            "VoxTell (MIC-DKFZ / nnU-Net team, CVPR 2026): free-text promptable "
+            "3D foundation segmentor. Fine-tune with --model voxtell. "
+            "Default prompt 'lung tumor' (override AGENTIC_RADIOGEN_VOXTELL_PROMPT). "
+            "Requires pip install voxtell; weights auto-download from mrokuss/VoxTell."
+        ),
+        source="huggingface",
+        hf_repo="mrokuss/VoxTell",
+        is_tumor_model=True,
+        priority=205,
+        operational_type="fine_tune",
+        direct_inference=False,
+    ),
+    TumorModelSpec(
+        model_id="biomedparse_v2",
+        diseases=("lung", "nsclc", "luad", "lusc", "tumor", "*"),
+        modalities=("CT", "MR", "PT"),
+        runner="biomedparse_v2",
+        description=(
+            "BiomedParse v2 (Microsoft, Nature Methods 2025 / CVPR 2025): "
+            "text-prompted 3D foundation segmentor. Fine-tune with "
+            "--model biomedparse_v2. Default prompt 'lung tumor' "
+            "(override AGENTIC_RADIOGEN_BIOMEDPARSE_PROMPT). Weights "
+            "auto-download from microsoft/BiomedParse."
+        ),
+        source="huggingface",
+        hf_repo="microsoft/BiomedParse",
+        weight_filename="biomedparse_v2.ckpt",
+        is_tumor_model=True,
+        priority=206,
+        operational_type="fine_tune",
+        direct_inference=False,
+    ),
     # --- 3. Promptable medical foundation (interactive GTV) ---
     TumorModelSpec(
         model_id="medsam",

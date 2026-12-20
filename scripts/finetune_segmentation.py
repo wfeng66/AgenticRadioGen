@@ -24,6 +24,11 @@ python scripts/finetune_segmentation.py \\
   --out-ckpt outputs/finetune/nnunet_ntcia_lora4/best.pt \\
   --mode evl --epoch 50 --lora 4
 
+# Foundation models (auto-download weights on first use):
+#   --model voxtell          DKFZ VoxTell (CVPR 2026); pip install voxtell
+#   --model biomedparse_v2   Microsoft BiomedParse v2
+# Optional prompts: AGENTIC_RADIOGEN_VOXTELL_PROMPT / AGENTIC_RADIOGEN_BIOMEDPARSE_PROMPT
+
 # ``--model nnunet`` auto-downloads Task006_Lung (Zenodo #4003545) into
 # data_cache/seg_models/nnunet_msd_lung/ on first use if weights are missing.
 
@@ -82,11 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Model to fine-tune (e.g. nnunet, nnunet_msd_lung, vista3d / "
-            "vista-3d / monai_vista3d, monai_swin_unetr_ssl). Catalog pretrained "
-            "weights are resolved automatically: nnunet → Task006_Lung "
-            "(Zenodo #4003545); vista3d → HuggingFace MONAI/vista3d bundle "
-            "under data_cache/seg_models/monai_vista3d/. Same datasets / "
-            "--mode / --no-tune / freeze / augm logic for all models. "
+            "vista-3d / monai_vista3d, voxtell, biomedparse_v2, "
+            "monai_swin_unetr_ssl). Catalog pretrained weights are resolved "
+            "automatically: nnunet → Task006_Lung (Zenodo #4003545); "
+            "vista3d → HuggingFace MONAI/vista3d; voxtell → mrokuss/VoxTell "
+            "voxtell_v1.1 (pip install voxtell); biomedparse_v2 → "
+            "microsoft/BiomedParse biomedparse_v2.ckpt. Same datasets / "
+            "--mode / --no-tune / freeze / augm / --lora logic for all models. "
             "Use --in-ckpt only to continue a prior fine-tune (baseline still "
             "uses the catalog download). Pass --no-download to disable fetches."
         ),

@@ -42,6 +42,11 @@ def test_normalize_model_aliases() -> None:
     assert normalize_model_name("vista-3d") == "monai_vista3d"
     assert normalize_model_name("vista_3d") == "monai_vista3d"
     assert normalize_model_name("monai_vista3d") == "monai_vista3d"
+    assert normalize_model_name("voxtell") == "voxtell"
+    assert normalize_model_name("vox-tell") == "voxtell"
+    assert normalize_model_name("biomedparse") == "biomedparse_v2"
+    assert normalize_model_name("biomedparse-v2") == "biomedparse_v2"
+    assert normalize_model_name("biomedparse_v2") == "biomedparse_v2"
 
 
 def test_ensure_pretrained_nnunet_downloads_task006_when_missing(
@@ -132,6 +137,29 @@ def test_vista3d_listed_for_finetune() -> None:
     assert "vista3d" in names
     assert "vista-3d" in names
     assert "monai_vista3d" in names
+
+
+def test_trainer_backend_for_voxtell_and_biomedparse() -> None:
+    for name, model_id in (
+        ("voxtell", "voxtell"),
+        ("vox-tell", "voxtell"),
+        ("biomedparse", "biomedparse_v2"),
+        ("biomedparse-v2", "biomedparse_v2"),
+    ):
+        spec = resolve_spec(name)
+        assert spec.model_id == model_id
+        assert trainer_backend(spec) == "monai"
+        assert get_trainer(name).name == "monai"
+
+
+def test_voxtell_and_biomedparse_listed_for_finetune() -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.resolve import list_finetune_models
+
+    names = list_finetune_models()
+    assert "voxtell" in names
+    assert "biomedparse" in names
+    assert "biomedparse_v2" in names
+    assert "biomedparse-v2" in names
 
 
 def test_discover_flat_pairs(tmp_path: Path) -> None:

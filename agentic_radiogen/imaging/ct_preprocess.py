@@ -7,6 +7,8 @@ Live catalog models own most intensity/spacing transforms:
 * **VISTA-3D bundle** (``configs/inference.json``): ``Spacingd(1.5 mm)``,
   ``CropForegroundd(margin=10)``, ``ScaleIntensityRanged`` HU→[0,1],
   ``Orientationd(RAS)``.
+* **VoxTell**: crop nonzero + per-volume z-score (no resampling).
+* **BiomedParse v2**: lung CT window W/L 1500/−160 → [0, 255].
 
 Fine-tune and ``--seg-ckpt`` inference call the helpers below so train and
 serve see the same voxel grid and intensity scale. Volumes are ``(Z,Y,X)``
@@ -26,12 +28,16 @@ VISTA_HU_MIN = -963.8247715525971
 VISTA_HU_MAX = 1053.678477684517
 VISTA_CROP_MARGIN = 10
 
+# BiomedParse v2 README lung window (W/L) → uint8-scale [0, 255].
+BIOMEDPARSE_LUNG_WINDOW = 1500.0
+BIOMEDPARSE_LUNG_LEVEL = -160.0
+
 
 @dataclass(frozen=True)
 class CTPreprocessSpec:
     """Model-specific CT preprocess (shared by fine-tune + seg-ckpt)."""
 
-    scheme: str  # "nnunet" | "vista3d" | "zscore"
+    scheme: str  # "nnunet" | "vista3d" | "voxtell" | "biomedparse_v2" | "zscore"
     target_spacing_zyx: tuple[float, float, float] | None = None
     intensity: dict[str, float] | None = None  # nnU-Net CT stats
     crop_foreground: bool = False
@@ -70,6 +76,27 @@ def spec_from_finetune_meta(
             scheme="nnunet",
             target_spacing_zyx=target_spacing_zyx,
             intensity=intensity,
+            crop_foreground=False,
+        )
+    if mid in {"voxtell", "vox_tell", "voxtell_v1"}:
+        # Official VoxTell: crop nonzero + per-volume z-score; no resampling.
+        return CTPreprocessSpec(
+            scheme="voxtell",
+            target_spacing_zyx=None,
+            intensity=None,
+            crop_foreground=True,
+            crop_margin=0,
+        )
+    if mid in {
+        "biomedparse",
+        "biomedparse_v2",
+        "biomedparse2",
+        "biomed_parse",
+    }:
+        return CTPreprocessSpec(
+            scheme="biomedparse_v2",
+            target_spacing_zyx=None,
+            intensity=None,
             crop_foreground=False,
         )
     return CTPreprocessSpec(
@@ -121,7 +148,10 @@ def preprocess_ct_volume(
         image = scale_intensity_vista(image)
     elif spec.scheme == "nnunet":
         image = normalize_nnunet_ct(image, spec.intensity)
+    elif spec.scheme == "biomedparse_v2":
+        image = scale_intensity_biomedparse_lung(image)
     else:
+        # nnU-Net fallback, VoxTell official z-score, and generic zscore.
         image = zscore_volume(image)
 
     return CTPreprocessResult(
@@ -155,6 +185,16 @@ def scale_intensity_vista(vol: np.ndarray) -> np.ndarray:
     x = np.asarray(vol, dtype=np.float32)
     x = np.clip(x, VISTA_HU_MIN, VISTA_HU_MAX)
     return (x - VISTA_HU_MIN) / max(VISTA_HU_MAX - VISTA_HU_MIN, 1e-6)
+
+
+def scale_intensity_biomedparse_lung(vol: np.ndarray) -> np.ndarray:
+    """Lung CT window (W:1500, L:-160) → [0, 255], matching BiomedParse v2."""
+    x = np.asarray(vol, dtype=np.float32)
+    half = 0.5 * float(BIOMEDPARSE_LUNG_WINDOW)
+    lo = float(BIOMEDPARSE_LUNG_LEVEL) - half
+    hi = float(BIOMEDPARSE_LUNG_LEVEL) + half
+    x = np.clip(x, lo, hi)
+    return (x - lo) / max(hi - lo, 1e-6) * 255.0
 
 
 def zscore_volume(vol: np.ndarray) -> np.ndarray:

@@ -112,10 +112,12 @@ def run_model(
             allow_download=allow_download,
             verbose=verbose,
         )
-    if spec.runner == "fine_tune":
+    if spec.runner in {"fine_tune", "voxtell", "biomedparse_v2"}:
         raise RuntimeError(
             f"Model '{spec.model_id}' is a fine-tune backbone "
-            f"({spec.operational_type}) — not a live segmentor."
+            f"({spec.operational_type}) — not a live segmentor. "
+            "Use scripts/finetune_segmentation.py --model "
+            f"{spec.model_id} and then --seg-ckpt for inference."
         )
     if spec.runner == "promptable":
         raise RuntimeError(

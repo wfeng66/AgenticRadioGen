@@ -42,7 +42,14 @@ class MonaiFineTuneTrainer:
         )
 
         model_id = normalize_model_name(cfg.model)
-        backend = "monai_vista3d" if model_id == "monai_vista3d" else self.name
+        if model_id == "monai_vista3d":
+            backend = "monai_vista3d"
+        elif model_id == "voxtell":
+            backend = "voxtell"
+        elif model_id == "biomedparse_v2":
+            backend = "biomedparse_v2"
+        else:
+            backend = self.name
         return run_torch_finetune(
             cfg,
             cases,

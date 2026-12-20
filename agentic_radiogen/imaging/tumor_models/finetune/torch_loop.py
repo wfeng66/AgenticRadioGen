@@ -343,6 +343,43 @@ def run_torch_finetune(
             f"(native vista3d132; class_id={net_meta.get('class_id')})",
             enabled=True,
         )
+    elif model_id in {"voxtell", "vox_tell", "voxtell_v1"}:
+        from agentic_radiogen.imaging.tumor_models.finetune.voxtell_weights import (
+            load_voxtell_for_finetune,
+        )
+
+        model, net_meta = load_voxtell_for_finetune(
+            catalog, device=device, verbose=True
+        )
+        patch_size = tuple(net_meta.get("patch_size") or (192, 192, 192))
+        intensity = None
+        log(
+            f"[finetune] VoxTell patch_size={patch_size} "
+            f"prompt={net_meta.get('prompt')!r} "
+            "(native VoxTellModel; catalog baseline)",
+            enabled=True,
+        )
+    elif model_id in {
+        "biomedparse_v2",
+        "biomedparse",
+        "biomedparse2",
+        "biomed_parse",
+    }:
+        from agentic_radiogen.imaging.tumor_models.finetune.biomedparse_weights import (
+            load_biomedparse_for_finetune,
+        )
+
+        model, net_meta = load_biomedparse_for_finetune(
+            catalog, device=device, verbose=True
+        )
+        patch_size = tuple(net_meta.get("patch_size") or (16, 512, 512))
+        intensity = None
+        log(
+            f"[finetune] BiomedParse v2 patch_size={patch_size} "
+            f"prompt={net_meta.get('prompt')!r} "
+            "(native BiomedParseModel; catalog baseline)",
+            enabled=True,
+        )
     else:
         if monai is None:
             raise RuntimeError(
@@ -408,6 +445,7 @@ def run_torch_finetune(
     pred_mask_dir = work / "pred_masks"
 
     is_vista = model_id in {"monai_vista3d", "vista3d", "vista_3d"}
+    native_kind = _native_foundation_kind(model_id)
 
     if no_tune:
         if not eval_cases or eval_loader_fg is None:
@@ -424,6 +462,7 @@ def run_torch_finetune(
                 init_path,
                 device=device,
                 is_vista=is_vista,
+                native_kind=native_kind,
                 lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
             )
         else:
@@ -597,6 +636,7 @@ def run_torch_finetune(
             init_path,
             device=device,
             is_vista=is_vista,
+            native_kind=native_kind,
             lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
         )
 
@@ -767,6 +807,7 @@ def run_torch_finetune(
             out,
             device=device,
             is_vista=is_vista,
+            native_kind=native_kind,
             lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
         )
         log(
@@ -1351,10 +1392,27 @@ def _ensure_lora_wrap(model, rank: int):
     return model
 
 
+def _native_foundation_kind(model_id: str) -> str:
+    mid = str(model_id or "").strip().lower().replace("-", "_")
+    if mid in {"monai_vista3d", "vista3d", "vista_3d"}:
+        return "vista"
+    if mid in {"voxtell", "vox_tell", "voxtell_v1"}:
+        return "voxtell"
+    if mid in {"biomedparse_v2", "biomedparse", "biomedparse2", "biomed_parse"}:
+        return "biomedparse"
+    return ""
+
+
 def _reload_finetune_weights(
-    model, ckpt_path: Path, *, device, is_vista: bool, lora_rank: int = 0
+    model,
+    ckpt_path: Path,
+    *,
+    device,
+    is_vista: bool,
+    lora_rank: int = 0,
+    native_kind: str = "",
 ):
-    """Reload FT / agentic weights; VISTA uses native loader, else soft_load."""
+    """Reload FT / agentic weights; foundation models use native loaders."""
     ckpt_rank = _peek_lora_rank(ckpt_path)
     if int(lora_rank) > 0 and ckpt_rank > 0 and int(lora_rank) != ckpt_rank:
         log(
@@ -1362,13 +1420,44 @@ def _reload_finetune_weights(
             f"keeping checkpoint adapters (r={ckpt_rank})",
             enabled=True,
         )
-    if is_vista:
+    kind = native_kind or ("vista" if is_vista else "")
+    if kind == "vista":
         from agentic_radiogen.imaging.tumor_models.finetune.vista3d_weights import (
             load_vista3d_for_finetune,
         )
 
         # LoRA dumps change key names (*.conv.weight); build net then wrap, then load.
         model, _ = load_vista3d_for_finetune(
+            ckpt_path,
+            device=device,
+            verbose=True,
+            load_weights=not bool(ckpt_rank),
+        )
+        if ckpt_rank:
+            model = _ensure_lora_wrap(model, ckpt_rank)
+            soft_load(model, ckpt_path, map_location=device)
+        return model
+    if kind == "voxtell":
+        from agentic_radiogen.imaging.tumor_models.finetune.voxtell_weights import (
+            load_voxtell_for_finetune,
+        )
+
+        model, _ = load_voxtell_for_finetune(
+            ckpt_path,
+            device=device,
+            verbose=True,
+            load_weights=not bool(ckpt_rank),
+        )
+        if ckpt_rank:
+            model = _ensure_lora_wrap(model, ckpt_rank)
+            soft_load(model, ckpt_path, map_location=device)
+        return model
+    if kind == "biomedparse":
+        from agentic_radiogen.imaging.tumor_models.finetune.biomedparse_weights import (
+            load_biomedparse_for_finetune,
+        )
+
+        model, _ = load_biomedparse_for_finetune(
             ckpt_path,
             device=device,
             verbose=True,
@@ -1549,6 +1638,16 @@ def _encoder_modules(model) -> list[Any]:
     vista = getattr(model, "vista", None)
     if vista is not None:
         enc = getattr(vista, "image_encoder", None)
+        if enc is not None:
+            return [enc]
+    voxtell = getattr(model, "voxtell", None)
+    if voxtell is not None:
+        enc = getattr(voxtell, "encoder", None)
+        if enc is not None:
+            return [enc]
+    biomedparse = getattr(model, "biomedparse", None)
+    if biomedparse is not None:
+        enc = getattr(biomedparse, "backbone", None)
         if enc is not None:
             return [enc]
     enc = getattr(model, "image_encoder", None)

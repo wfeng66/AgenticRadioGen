@@ -3,10 +3,12 @@ from pathlib import Path
 import pytest
 
 from agentic_radiogen.imaging.tumor_models import (
+    biomedparse_v2,
     monai_lung_nodule,
     monai_vista3d,
     nnunet_autopet,
     nnunet_lung,
+    voxtell,
 )
 
 
@@ -17,6 +19,8 @@ from agentic_radiogen.imaging.tumor_models import (
         (nnunet_autopet, "AGENTIC_RADIOGEN_AUTOPET_CACHE", "nnunet_autopet"),
         (monai_vista3d, "AGENTIC_RADIOGEN_VISTA3D_CACHE", "monai_vista3d"),
         (monai_lung_nodule, "AGENTIC_RADIOGEN_MONAI_LUNG_CACHE", "monai_lung_nodule"),
+        (voxtell, "AGENTIC_RADIOGEN_VOXTELL_CACHE", "voxtell"),
+        (biomedparse_v2, "AGENTIC_RADIOGEN_BIOMEDPARSE_CACHE", "biomedparse_v2"),
     ],
 )
 def test_model_cache_roots_default_to_project_cache(
