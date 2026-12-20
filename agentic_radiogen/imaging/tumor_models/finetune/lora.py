@@ -24,6 +24,7 @@ def apply_lora(model: Any, rank: int, *, alpha: float | None = None) -> Any:
         raise ValueError(f"LoRA rank must be >= 1; got {rank}")
     scale_alpha = float(alpha) if alpha is not None else float(r)
     _wrap_children(model, r=r, alpha=scale_alpha, parent_cls=(nn.Conv3d, nn.Conv2d, nn.Linear))
+    _move_lora_with_backbone(model)
     mark_only_lora_trainable(model)
     return model
 
@@ -110,6 +111,35 @@ def zero_lora_delta(model: Any) -> int:
     return n
 
 
+def _module_device_dtype(module: Any) -> tuple[Any, Any] | None:
+    for p in module.parameters(recurse=False):
+        return p.device, p.dtype
+    for p in module.parameters():
+        return p.device, p.dtype
+    return None
+
+
+def _place_like(dst: Any, src: Any) -> Any:
+    info = _module_device_dtype(src)
+    if info is None:
+        return dst
+    device, dtype = info
+    return dst.to(device=device, dtype=dtype)
+
+
+def _move_lora_with_backbone(model: Any) -> None:
+    """New LoRA tensors default to CPU; follow the already-placed backbone."""
+    info = None
+    for name, p in model.named_parameters():
+        if _LORA_MARK not in name:
+            info = (p.device, p.dtype)
+            break
+    if info is None:
+        return
+    device, dtype = info
+    model.to(device=device, dtype=dtype)
+
+
 def remap_unwrapped_keys(cleaned: dict[str, Any], model_sd: dict[str, Any]) -> dict[str, Any]:
     """Map catalog ``foo.weight`` onto LoRA inner ``foo.conv.weight`` / ``foo.linear.weight``."""
     remapped: dict[str, Any] = {}
@@ -179,6 +209,8 @@ def _make_lora_modules():
                 bias=False,
             )
             self.lora_b = nn.Conv3d(r, conv.out_channels, kernel_size=1, bias=False)
+            self.lora_a = _place_like(self.lora_a, conv)
+            self.lora_b = _place_like(self.lora_b, conv)
             nn.init.kaiming_uniform_(self.lora_a.weight, a=5**0.5)
             nn.init.zeros_(self.lora_b.weight)
             for p in self.conv.parameters():
@@ -203,6 +235,8 @@ def _make_lora_modules():
                 bias=False,
             )
             self.lora_b = nn.Conv2d(r, conv.out_channels, kernel_size=1, bias=False)
+            self.lora_a = _place_like(self.lora_a, conv)
+            self.lora_b = _place_like(self.lora_b, conv)
             nn.init.kaiming_uniform_(self.lora_a.weight, a=5**0.5)
             nn.init.zeros_(self.lora_b.weight)
             for p in self.conv.parameters():
@@ -219,6 +253,8 @@ def _make_lora_modules():
             self.scaling = float(alpha) / float(r)
             self.lora_a = nn.Linear(linear.in_features, r, bias=False)
             self.lora_b = nn.Linear(r, linear.out_features, bias=False)
+            self.lora_a = _place_like(self.lora_a, linear)
+            self.lora_b = _place_like(self.lora_b, linear)
             nn.init.kaiming_uniform_(self.lora_a.weight, a=5**0.5)
             nn.init.zeros_(self.lora_b.weight)
             for p in self.linear.parameters():

@@ -108,6 +108,8 @@ def test_apply_lora_identity_and_only_adapters_trainable() -> None:
     with torch.no_grad():
         y1 = model(x)
     assert torch.allclose(y0, y1, atol=1e-5, rtol=1e-5)
+    assert len({p.device for p in model.parameters()}) == 1
+    assert len({p.dtype for p in model.parameters()}) == 1
 
     # Accidental backbone unfreeze is undone before the optimizer is built.
     for p in model.parameters():
@@ -118,6 +120,21 @@ def test_apply_lora_identity_and_only_adapters_trainable() -> None:
     assert all(
         p.requires_grad == ("lora_" in n) for n, p in model.named_parameters()
     )
+
+
+def test_lora_wrap_follows_cuda_backbone() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from agentic_radiogen.imaging.tumor_models.finetune.lora import apply_lora
+
+    model = _tiny_seg_net().cuda()
+    apply_lora(model, 4)
+    assert all(p.is_cuda for p in model.parameters())
+    x = torch.randn(1, 1, 8, 8, 8, device="cuda")
+    with torch.no_grad():
+        y = model(x)
+    assert y.is_cuda
 
 
 def test_lora_checkpoint_roundtrip(tmp_path: Path) -> None:

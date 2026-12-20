@@ -612,6 +612,7 @@ def run_torch_finetune(
             apply_lora(model, lora_rank)
         else:
             mark_only_lora_trainable(model)
+        model.to(device)
         n_lora = sum(p.numel() for n, p in model.named_parameters() if "lora_" in n)
         n_all = sum(p.numel() for p in model.parameters())
         log(
