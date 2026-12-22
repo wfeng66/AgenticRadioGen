@@ -64,6 +64,49 @@ def test_biomedparse_binary_wrapper_emits_two_class_logits() -> None:
     assert tuple(y.shape) == (1, 2, 3, 8, 8)
 
 
+def _write_fake_biomedparse_code(root) -> None:
+    (root / "src" / "model").mkdir(parents=True)
+    (root / "src" / "model" / "biomedparse_3D.py").write_text("# stub\n", encoding="utf-8")
+    (root / "configs" / "model").mkdir(parents=True)
+    (root / "configs" / "model" / "biomedparse_3D.yaml").write_text(
+        "_target_: stub\n", encoding="utf-8"
+    )
+
+
+def test_biomedparse_code_root_finds_github_v2_archive_folder(
+    tmp_path, monkeypatch
+) -> None:
+    from agentic_radiogen.imaging.tumor_models import biomedparse_v2
+
+    cache = tmp_path / "biomedparse_v2"
+    code = cache / "BiomedParse-2"
+    _write_fake_biomedparse_code(code)
+    monkeypatch.setenv("AGENTIC_RADIOGEN_BIOMEDPARSE_CACHE", str(cache))
+    monkeypatch.delenv("AGENTIC_RADIOGEN_BIOMEDPARSE_ROOT", raising=False)
+
+    assert biomedparse_v2.biomedparse_code_root() == code
+
+
+def test_biomedparse_download_accepts_github_stripped_v_folder(
+    tmp_path, monkeypatch
+) -> None:
+    import io
+    import zipfile
+
+    from agentic_radiogen.imaging.tumor_models import biomedparse_v2
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("BiomedParse-2/src/model/biomedparse_3D.py", "# stub\n")
+        zf.writestr("BiomedParse-2/configs/model/biomedparse_3D.yaml", "_target_: stub\n")
+    payload = buf.getvalue()
+
+    monkeypatch.setattr(biomedparse_v2, "_download_code_zip", lambda: payload)
+    found = biomedparse_v2._download_code(tmp_path, verbose=False)
+    assert found == tmp_path / "BiomedParse-2"
+    assert biomedparse_v2._code_ready(found)
+
+
 def test_voxtell_model_dir_from_fold_checkpoint(tmp_path) -> None:
     from agentic_radiogen.imaging.tumor_models.voxtell import (
         model_dir_from_checkpoint,

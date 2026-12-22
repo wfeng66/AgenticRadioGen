@@ -17,8 +17,15 @@ from agentic_radiogen.util.progress import log
 _DEFAULT_CACHE = Path.cwd() / "data_cache" / "seg_models" / "biomedparse_v2"
 _HF_REPO = "microsoft/BiomedParse"
 _CKPT_NAME = "biomedparse_v2.ckpt"
-_CODE_ZIP = "https://github.com/microsoft/BiomedParse/archive/refs/heads/v2.zip"
+_CODE_ZIP_URLS = (
+    "https://github.com/microsoft/BiomedParse/archive/refs/heads/v2.zip",
+    "https://codeload.github.com/microsoft/BiomedParse/zip/refs/heads/v2",
+)
+# GitHub strips a leading "v" from archive folder names, so branch v2
+# extracts as BiomedParse-2 rather than BiomedParse-v2.
+_CODE_DIR_NAMES = ("BiomedParse-2", "BiomedParse-v2", "BiomedParse")
 _MIN_CKPT_BYTES = 1_000_000
+_DOWNLOAD_TIMEOUT_S = 600
 
 
 def cache_root() -> Path:
@@ -38,14 +45,7 @@ def biomedparse_code_root() -> Path | None:
     candidates: list[Path] = []
     if env:
         candidates.append(Path(env).expanduser())
-    root = cache_root()
-    candidates.extend(
-        [
-            root / "BiomedParse",
-            root / "BiomedParse-v2",
-            root,
-        ]
-    )
+    candidates.extend(_code_candidates(cache_root()))
     for cand in candidates:
         if _code_ready(cand):
             return cand
@@ -109,25 +109,83 @@ def _code_ready(path: Path) -> bool:
     ).is_file()
 
 
+def _code_candidates(root: Path) -> list[Path]:
+    """Known archive folder names first, then any extracted child directory."""
+    root = Path(root)
+    ordered: list[Path] = [root / name for name in _CODE_DIR_NAMES]
+    ordered.append(root)
+    seen = {p.resolve() if p.exists() else p for p in ordered}
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if not child.is_dir():
+                continue
+            key = child.resolve()
+            if key in seen:
+                continue
+            ordered.append(child)
+            seen.add(key)
+    return ordered
+
+
+def _find_code_root(dest: Path) -> Path | None:
+    for cand in _code_candidates(dest):
+        if _code_ready(cand):
+            return cand
+    return None
+
+
 def _download_code(dest: Path, *, verbose: bool) -> Path:
+    existing = _find_code_root(dest)
+    if existing is not None:
+        log(f"[seg-model] Reusing BiomedParse v2 code → {existing}", enabled=verbose)
+        return existing
     log(
         "[seg-model] Downloading BiomedParse v2 source "
         "(github.com/microsoft/BiomedParse branch v2)…",
         enabled=verbose,
     )
-    with urlopen(_CODE_ZIP, timeout=120) as resp:
-        payload = resp.read()
-    with zipfile.ZipFile(BytesIO(payload)) as zf:
+    payload = _download_code_zip()
+    try:
+        zf = zipfile.ZipFile(BytesIO(payload))
+    except zipfile.BadZipFile as exc:
+        raise FileNotFoundError(
+            "BiomedParse v2 source download was not a zip archive "
+            f"({len(payload)} bytes)."
+        ) from exc
+    with zf:
         zf.extractall(dest)
-    # GitHub zipball folder is BiomedParse-v2
-    for name in ("BiomedParse-v2", "BiomedParse"):
-        cand = dest / name
-        if _code_ready(cand):
-            log(f"[seg-model] Installed BiomedParse v2 code → {cand}", enabled=verbose)
-            return cand
+    found = _find_code_root(dest)
+    if found is not None:
+        log(f"[seg-model] Installed BiomedParse v2 code → {found}", enabled=verbose)
+        return found
+    extracted = sorted(p.name for p in dest.iterdir()) if dest.is_dir() else []
     raise FileNotFoundError(
-        f"BiomedParse v2 source extracted under {dest} but src/model is missing"
+        f"BiomedParse v2 source extracted under {dest} but src/model is missing. "
+        f"Extracted entries: {extracted}"
     )
+
+
+def _download_code_zip() -> bytes:
+    from urllib.request import Request
+
+    last_error: Exception | None = None
+    for url in _CODE_ZIP_URLS:
+        try:
+            req = Request(url, headers={"User-Agent": "agentic-radiogen/0.1"})
+            with urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp:
+                payload = resp.read()
+            if payload[:2] == b"PK":
+                return payload
+            last_error = FileNotFoundError(
+                f"BiomedParse v2 source download from {url} was not a zip "
+                f"({len(payload)} bytes)."
+            )
+        except Exception as exc:  # noqa: BLE001 — try the next GitHub URL
+            last_error = exc
+    raise FileNotFoundError(
+        "Failed to download BiomedParse v2 source from GitHub "
+        f"({last_error})"
+    ) from last_error
 
 
 def _download_ckpt(dest: Path, *, verbose: bool) -> Path:
