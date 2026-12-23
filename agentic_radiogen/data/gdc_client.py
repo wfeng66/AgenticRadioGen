@@ -51,6 +51,7 @@ _CLINICAL_FILE_FIELDS = ",".join(
         "experimental_strategy",
         "file_size",
         "md5sum",
+        "data_format",
         "cases.submitter_id",
     ]
 )
@@ -115,6 +116,40 @@ class GdcClient:
         self.base_url = base_url.rstrip("/")
         self._post = poster or post_json
         self._download = downloader or get_bytes
+
+    def get_seg_prompt_case(self, submitter_id: str) -> dict[str, Any] | None:
+        """Primary-diagnosis fields used to build a shared lung segmentation prompt."""
+        payload = {
+            "filters": {
+                "op": "in",
+                "content": {
+                    "field": "submitter_id",
+                    "value": [submitter_id],
+                },
+            },
+            "fields": ",".join(
+                [
+                    "submitter_id",
+                    "project.project_id",
+                    "diagnoses.primary_diagnosis",
+                    "diagnoses.ajcc_pathologic_t",
+                    "diagnoses.laterality",
+                    "diagnoses.tissue_or_organ_of_origin",
+                    "diagnoses.site_of_resection_or_biopsy",
+                    "diagnoses.classification_of_tumor",
+                    "diagnoses.diagnosis_is_primary_disease",
+                ]
+            ),
+            "expand": "diagnoses,project",
+            "size": 2,
+            "from": 0,
+        }
+        data = self._post(f"{self.base_url}/cases", payload)
+        hits = data.get("data", {}).get("hits", []) if isinstance(data, dict) else []
+        for hit in hits:
+            if isinstance(hit, dict) and hit.get("submitter_id") == submitter_id:
+                return hit
+        return None
 
     def get_case_details(self, submitter_id: str) -> dict[str, Any] | None:
         """Return the public GDC case fields useful for a patient-level review."""

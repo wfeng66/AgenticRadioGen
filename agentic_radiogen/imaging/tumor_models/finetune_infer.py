@@ -126,6 +126,8 @@ def run_seg_checkpoint_mask(
     force_model_id: str | None = None,
     device: str | None = None,
     verbose: bool = True,
+    patient_id: str | None = None,
+    disease: str | None = None,
 ) -> tuple[np.ndarray, str, str]:
     """Return ``(mask, backend_label, model_id)`` from a fine-tuned checkpoint."""
     path = resolve_local_path(ckpt_path)
@@ -183,6 +185,8 @@ def run_seg_checkpoint_mask(
             state=state,
             device=torch_device,
             verbose=verbose,
+            patient_id=patient_id,
+            disease=disease,
         )
     elif "biomedparse" in str(model_id).lower() or backend in {"biomedparse_v2"}:
         mask = _predict_biomedparse(
@@ -192,6 +196,8 @@ def run_seg_checkpoint_mask(
             state=state,
             device=torch_device,
             verbose=verbose,
+            patient_id=patient_id,
+            disease=disease,
         )
     elif backend in {"monai", "monai_bundle"}:
         mask = _predict_monai_unet(
@@ -354,6 +360,22 @@ def _predict_vista(
     return restore_pred_to_full_fov(pred, cut_rec, full_shape).astype(bool)
 
 
+def _prompt_for_patient(
+    patient_id: str | None,
+    *,
+    disease: str | None,
+    verbose: bool,
+) -> str | None:
+    pid = (patient_id or "").strip()
+    if not pid:
+        return None
+    from agentic_radiogen.agents.seg_prompt import SegPromptAgent
+
+    return SegPromptAgent(allow_download=True, verbose=verbose).prompt_for(
+        pid, disease=disease
+    )
+
+
 def _predict_voxtell(
     volume: np.ndarray,
     *,
@@ -362,6 +384,8 @@ def _predict_voxtell(
     state: dict[str, Any],
     device,
     verbose: bool,
+    patient_id: str | None = None,
+    disease: str | None = None,
 ) -> np.ndarray:
     from agentic_radiogen.imaging.ct_preprocess import (
         pred_to_original_grid,
@@ -377,8 +401,9 @@ def _predict_voxtell(
 
     import torch
 
+    prompt = _prompt_for_patient(patient_id, disease=disease, verbose=verbose)
     model, meta = load_voxtell_for_finetune(
-        arch_ckpt, device=device, verbose=verbose
+        arch_ckpt, device=device, verbose=verbose, prompt=prompt
     )
     from agentic_radiogen.imaging.tumor_models.finetune.lora import apply_lora_if_needed
 
@@ -389,6 +414,8 @@ def _predict_voxtell(
         f"missing={len(missing)} unexpected={len(unexpected)}",
         enabled=verbose,
     )
+    if prompt and hasattr(model, "set_prompts"):
+        model.set_prompts([prompt])
     model.eval()
     patch_size = tuple(meta.get("patch_size") or (192, 192, 192))
     spec = spec_from_finetune_meta(model_id="voxtell")
@@ -405,7 +432,7 @@ def _predict_voxtell(
     x = torch.from_numpy(pp.image[None, None]).float().to(device)
     with torch.no_grad():
         logits = sliding_window_inference(
-            model, x, patch_size=patch_size, overlap=0.5
+            model, x, patch_size=patch_size, overlap=0.5, prompt=prompt
         )
         if isinstance(logits, (list, tuple)):
             logits = logits[0]
@@ -422,6 +449,8 @@ def _predict_biomedparse(
     state: dict[str, Any],
     device,
     verbose: bool,
+    patient_id: str | None = None,
+    disease: str | None = None,
 ) -> np.ndarray:
     from agentic_radiogen.imaging.ct_preprocess import (
         pred_to_original_grid,
@@ -437,8 +466,9 @@ def _predict_biomedparse(
 
     import torch
 
+    prompt = _prompt_for_patient(patient_id, disease=disease, verbose=verbose)
     model, meta = load_biomedparse_for_finetune(
-        arch_ckpt, device=device, verbose=verbose
+        arch_ckpt, device=device, verbose=verbose, prompt=prompt
     )
     from agentic_radiogen.imaging.tumor_models.finetune.lora import apply_lora_if_needed
 
@@ -449,6 +479,8 @@ def _predict_biomedparse(
         f"missing={len(missing)} unexpected={len(unexpected)}",
         enabled=verbose,
     )
+    if prompt and hasattr(model, "set_prompts"):
+        model.set_prompts([prompt])
     model.eval()
     patch_size = tuple(meta.get("patch_size") or (16, 512, 512))
     spec = spec_from_finetune_meta(model_id="biomedparse_v2")
@@ -465,7 +497,7 @@ def _predict_biomedparse(
     x = torch.from_numpy(pp.image[None, None]).float().to(device)
     with torch.no_grad():
         logits = sliding_window_inference(
-            model, x, patch_size=patch_size, overlap=0.5
+            model, x, patch_size=patch_size, overlap=0.5, prompt=prompt
         )
         if isinstance(logits, (list, tuple)):
             logits = logits[0]

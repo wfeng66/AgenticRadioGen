@@ -51,6 +51,7 @@ def make_roi_mask(
     spacing_zyx: tuple[float, float, float] | None = None,
     force_model_id: str | None = None,
     force_seg_ckpt: str | None = None,
+    patient_id: str | None = None,
 ) -> tuple[np.ndarray, str, str, str]:
     """Create a segmentation mask via ``SegmentationAgent``.
 
@@ -69,6 +70,7 @@ def make_roi_mask(
         spacing_zyx=spacing_zyx,
         force_model_id=force_model_id,
         force_seg_ckpt=force_seg_ckpt,
+        patient_id=patient_id,
     )
     attempted = "|".join(result.attempts) if result.attempts else result.model_id
     return result.mask, result.backend, result.model_id, attempted

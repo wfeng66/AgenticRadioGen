@@ -30,15 +30,19 @@ def load_biomedparse_for_finetune(
     """Build BiomedParse v2, load catalog / FT weights, wrap for binary DiceCE."""
     from agentic_radiogen.imaging.tumor_models.biomedparse_v2 import (
         biomedparse_prompt,
+        ensure_biomedparse_runtime,
         ensure_biomedparse_v2,
+        import_biomedparse_pixel_decoder,
     )
 
     ckpt_path = Path(ckpt_path).expanduser().resolve()
     text = (prompt or biomedparse_prompt()).strip() or "lung tumor"
+    ensure_biomedparse_runtime(verbose=verbose, allow_install=True)
     code_root, catalog_ckpt = ensure_biomedparse_v2(
         verbose=verbose, allow_download=True
     )
     _ensure_repo_on_path(code_root)
+    import_biomedparse_pixel_decoder(code_root)
 
     inner = _build_biomedparse_model(code_root)
     agentic = _is_agentic_biomedparse_ckpt(ckpt_path)
@@ -81,9 +85,11 @@ def _catalog_ckpt_for_load(path: Path, fallback: Path) -> Path:
 
 
 def _ensure_repo_on_path(code_root: Path) -> None:
-    root = str(Path(code_root).resolve())
-    if root not in sys.path:
-        sys.path.insert(0, root)
+    from agentic_radiogen.imaging.tumor_models.biomedparse_v2 import (
+        prepare_biomedparse_imports,
+    )
+
+    prepare_biomedparse_imports(code_root)
 
 
 def _build_biomedparse_model(code_root: Path):
@@ -93,8 +99,8 @@ def _build_biomedparse_model(code_root: Path):
         from hydra.core.global_hydra import GlobalHydra
     except ImportError as exc:
         raise RuntimeError(
-            "BiomedParse v2 requires hydra-core (and timm / transformers). "
-            "Install: pip install hydra-core timm transformers"
+            "BiomedParse v2 requires hydra-core, fvcore, timm, transformers. "
+            "Install: pip install hydra-core fvcore timm transformers safetensors"
         ) from exc
 
     config_dir = str((Path(code_root) / "configs" / "model").resolve())
@@ -119,17 +125,30 @@ def _BiomedParseBinarySeg(network: Any, *, prompt: str) -> Any:
             self.biomedparse = network
             self.prompt = str(prompt)
             self.slice_batch_size = int(_SLICE_BATCH)
+            self._batch_prompts: list[str] | None = None
+
+        def set_prompt(self, prompt: str) -> None:
+            self.set_prompts([prompt])
+
+        def set_prompts(self, prompts) -> None:
+            self._batch_prompts = [str(p).strip() or self.prompt for p in prompts]
+
+        def precompute_prompts(self, prompts) -> None:
+            del prompts
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if x.ndim != 5:
                 raise ValueError(f"Expected x (B,1,Z,Y,X); got {tuple(x.shape)}")
             outs: list[torch.Tensor] = []
             for i in range(int(x.shape[0])):
-                fg = self._forward_volume(x[i, 0])
+                prompt = self.prompt
+                if self._batch_prompts:
+                    prompt = self._batch_prompts[min(i, len(self._batch_prompts) - 1)]
+                fg = self._forward_volume(x[i, 0], prompt=prompt)
                 outs.append(torch.cat([-fg, fg], dim=0).unsqueeze(0))
             return torch.cat(outs, dim=0)
 
-        def _forward_volume(self, vol: torch.Tensor) -> torch.Tensor:
+        def _forward_volume(self, vol: torch.Tensor, *, prompt: str | None = None) -> torch.Tensor:
             # vol: (Z,Y,X) intensities in BiomedParse [0, 255] scale.
             z, y, x = (int(v) for v in vol.shape)
             image = vol.unsqueeze(0)  # 1, Z, Y, X  (channel, D, H, W)
@@ -143,7 +162,7 @@ def _BiomedParseBinarySeg(network: Any, *, prompt: str) -> Any:
 
             net = self.biomedparse
             prompt_features = net.sem_seg_head.encode_prompts(
-                text=[self.prompt], eval=not self.training
+                text=[prompt or self.prompt], eval=not self.training
             )
             n_slices = int(rgb.shape[0])
             p = int(prompt_features["num_prompts"][0])

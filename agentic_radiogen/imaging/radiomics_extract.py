@@ -302,6 +302,7 @@ def extract_radiomics_from_volume(
         spacing_zyx=spacing_zyx,
         force_model_id=force_model_id,
         force_seg_ckpt=force_seg_ckpt,
+        patient_id=patient_id,
     )
     n_mask_voxels = int(np.asarray(mask).astype(bool).sum())
     if n_mask_voxels <= 0:

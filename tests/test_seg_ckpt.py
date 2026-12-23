@@ -100,7 +100,7 @@ def test_force_seg_ckpt_skips_ranking(tmp_path: Path, monkeypatch: pytest.Monkey
 
     agent._try_spec = _fake_try  # type: ignore[method-assign]
 
-    def _fake_run(volume, ckpt, *, spacing_zyx=None, force_model_id=None, verbose=True):
+    def _fake_run(volume, ckpt, *, spacing_zyx=None, force_model_id=None, verbose=True, **_kwargs):
         mask = np.zeros_like(volume, dtype=bool)
         mask[2:6, 6:12, 6:12] = True
         return mask, "finetune:best.pt", "nnunet_msd_lung"

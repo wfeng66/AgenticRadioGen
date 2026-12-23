@@ -415,6 +415,13 @@ def run_torch_finetune(
     )
 
     loss_fn = _build_dice_ce_loss(monai)
+    case_prompts = _case_prompts_for_model(
+        model,
+        cases,
+        allow_download=bool(cfg.allow_download),
+        work_dir=work,
+    )
+    _prepare_prompt_model(model, case_prompts)
 
     # Dual holdout protocols: FG-centered patch + full-volume sliding window.
     eval_loader_fg = None
@@ -429,6 +436,7 @@ def run_torch_finetune(
                 organ_cut=organ_cut,
                 fg_oversample=1.0,
                 augm=False,
+                prompts=case_prompts,
             ),
             batch_size=1,
             shuffle=False,
@@ -465,6 +473,7 @@ def run_torch_finetune(
                 native_kind=native_kind,
                 lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
             )
+            _prepare_prompt_model(model, case_prompts)
         else:
             log(
                 f"[finetune] --no-tune: evaluating catalog weights {catalog}",
@@ -487,6 +496,7 @@ def run_torch_finetune(
                 preprocess_spec=preprocess_spec,
                 organ_cut=organ_cut,
                 pred_mask_dir=pred_mask_dir,
+                prompts=case_prompts,
             ),
         }
         log(
@@ -557,6 +567,7 @@ def run_torch_finetune(
             organ_cut=organ_cut,
             fg_oversample=0.67,
             augm=use_augm,
+            prompts=case_prompts,
         ),
         batch_size=max(1, int(cfg.batch_size)),
         shuffle=True,
@@ -579,6 +590,7 @@ def run_torch_finetune(
                 intensity=intensity,
                 preprocess_spec=preprocess_spec,
                 organ_cut=organ_cut,
+                prompts=case_prompts,
             ),
         }
         baseline = baseline_both["fg_centered"]
@@ -639,6 +651,7 @@ def run_torch_finetune(
             native_kind=native_kind,
             lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
         )
+        _prepare_prompt_model(model, case_prompts)
 
     lora_rank = int(getattr(cfg, "lora_rank", 0) or 0)
     if lora_rank > 0:
@@ -810,6 +823,7 @@ def run_torch_finetune(
             native_kind=native_kind,
             lora_rank=int(getattr(cfg, "lora_rank", 0) or 0),
         )
+        _prepare_prompt_model(model, case_prompts)
         log(
             "[finetune] Running dual final_test on best ckpt: "
             "fg_centered + full_volume (saving pred masks)…",
@@ -827,6 +841,7 @@ def run_torch_finetune(
                 preprocess_spec=preprocess_spec,
                 organ_cut=organ_cut,
                 pred_mask_dir=pred_mask_dir,
+                prompts=case_prompts,
             ),
         }
         log(
@@ -947,6 +962,61 @@ def _cuda_preflight(device) -> None:
         ) from exc
 
 
+def apply_model_prompts(model, prompts) -> None:
+    """Set per-sample text prompts when the backbone supports them."""
+    setter = getattr(model, "set_prompts", None)
+    if not callable(setter) or prompts is None:
+        return
+    if isinstance(prompts, str):
+        texts = [prompts]
+    else:
+        texts = [str(p) for p in prompts]
+    setter(texts)
+
+
+def forward_seg_model(model, x, prompts=None):
+    """Image forward that keeps autograd; prompts are conditioning only."""
+    apply_model_prompts(model, prompts)
+    return model(x)
+
+
+def _prepare_prompt_model(model, case_prompts: dict[str, str] | None) -> None:
+    if not case_prompts:
+        return
+    precompute = getattr(model, "precompute_prompts", None)
+    if callable(precompute):
+        unique = sorted({str(v) for v in case_prompts.values() if str(v).strip()})
+        log(
+            f"[finetune] encoding {len(unique)} unique segmentation prompts",
+            enabled=True,
+        )
+        precompute(unique)
+
+
+def _case_prompts_for_model(
+    model,
+    cases: list[CasePair],
+    *,
+    allow_download: bool,
+    work_dir: Path,
+) -> dict[str, str] | None:
+    if not callable(getattr(model, "set_prompts", None)):
+        return None
+    from agentic_radiogen.agents.seg_prompt import SegPromptAgent
+
+    agent = SegPromptAgent(allow_download=allow_download, verbose=False)
+    prompts = agent.prompts_for([c.case_id for c in cases])
+    path = Path(work_dir) / "seg_prompts.json"
+    path.write_text(json.dumps(prompts, indent=2) + "\n", encoding="utf-8")
+    n_custom = sum(1 for p in prompts.values() if p != "CT: lung tumor")
+    log(
+        f"[finetune] per-case prompts for {len(prompts)} cases "
+        f"({n_custom} with shared clinical fields) → {path}",
+        enabled=True,
+    )
+    return prompts
+
+
 def train_one_epoch(model, loader, loss_fn, optim, device) -> dict[str, float]:
     import torch
 
@@ -957,7 +1027,7 @@ def train_one_epoch(model, loader, loss_fn, optim, device) -> dict[str, float]:
         x = batch["image"].to(device)
         y = batch["label"].to(device)
         optim.zero_grad(set_to_none=True)
-        logits = model(x)
+        logits = forward_seg_model(model, x, batch.get("prompt"))
         if isinstance(logits, (list, tuple)):
             logits = logits[0]
         loss = loss_fn(logits, y)
@@ -982,7 +1052,7 @@ def evaluate_loader(model, loader, loss_fn, device) -> dict[str, float]:
         for batch in loader:
             x = batch["image"].to(device)
             y = batch["label"].to(device)
-            logits = model(x)
+            logits = forward_seg_model(model, x, batch.get("prompt"))
             if isinstance(logits, (list, tuple)):
                 logits = logits[0]
             loss = loss_fn(logits, y)
@@ -1011,6 +1081,7 @@ def evaluate_full_volume(
     organ_cut: bool = True,
     overlap: float = 0.5,
     pred_mask_dir: Path | None = None,
+    prompts: dict[str, str] | None = None,
 ) -> dict[str, float]:
     """Whole-scan metrics via sliding-window inference (nnU-Net-style).
 
@@ -1073,8 +1144,15 @@ def evaluate_full_volume(
 
             x = torch.from_numpy(image[None, None]).float().to(device)
             y = torch.from_numpy(label[None, None]).float().to(device)
+            case_prompt = None
+            if prompts:
+                case_prompt = prompts.get(case.case_id)
             logits = sliding_window_inference(
-                model, x, patch_size=patch_size, overlap=overlap
+                model,
+                x,
+                patch_size=patch_size,
+                overlap=overlap,
+                prompt=case_prompt,
             )
             if isinstance(logits, (list, tuple)):
                 logits = logits[0]
@@ -1139,6 +1217,7 @@ def sliding_window_inference(
     *,
     patch_size: tuple[int, int, int],
     overlap: float = 0.5,
+    prompt: str | None = None,
 ):
     """Slide ``patch_size`` over ``x`` (1,1,Z,Y,X), stitch logits with overlap weights.
 
@@ -1167,9 +1246,11 @@ def sliding_window_inference(
     step_y = max(1, int(round(py * (1.0 - overlap))))
     step_x = max(1, int(round(px * (1.0 - overlap))))
 
+    if prompt:
+        apply_model_prompts(model, [prompt])
     # Probe channel count.
     with torch.no_grad():
-        probe = model(x[:, :, :pz, :py, :px])
+        probe = forward_seg_model(model, x[:, :, :pz, :py, :px], [prompt] if prompt else None)
         if isinstance(probe, (list, tuple)):
             probe = probe[0]
         n_class = int(probe.shape[1])
@@ -1197,7 +1278,9 @@ def sliding_window_inference(
         for y0 in y_starts:
             for x0 in x_starts:
                 patch = x[:, :, z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px]
-                logits = model(patch)
+                logits = forward_seg_model(
+                    model, patch, [prompt] if prompt else None
+                )
                 if isinstance(logits, (list, tuple)):
                     logits = logits[0]
                 acc[:, :, z0 : z0 + pz, y0 : y0 + py, x0 : x0 + px] += logits * win
@@ -1739,6 +1822,7 @@ class NiftiSegDataset:
         organ_cut: bool = True,
         fg_oversample: float = 0.67,
         augm: bool = False,
+        prompts: dict[str, str] | None = None,
     ) -> None:
         from agentic_radiogen.imaging.ct_preprocess import (
             CTPreprocessSpec,
@@ -1752,6 +1836,7 @@ class NiftiSegDataset:
         self.fg_oversample = float(fg_oversample)
         self.augm = bool(augm)
         self.organ_cut = bool(organ_cut)
+        self.prompts = dict(prompts or {})
         if preprocess_spec is not None:
             self.preprocess_spec = preprocess_spec
         elif intensity is not None:
@@ -1805,11 +1890,15 @@ class NiftiSegDataset:
         )
         if self.training and self.augm:
             image_t, label_t = apply_train_augmentations(image_t, label_t)
-        return {
+        out = {
             "image": torch.from_numpy(image_t[None]).float(),
             "label": torch.from_numpy(label_t[None]).float(),
             "spacing_zyx": torch.tensor(spacing, dtype=torch.float32),
+            "case_id": case.case_id,
         }
+        if self.prompts:
+            out["prompt"] = self.prompts.get(case.case_id, "lung tumor")
+        return out
 
 
 def _load_nifti(path: Path) -> np.ndarray:

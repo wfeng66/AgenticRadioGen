@@ -36,11 +36,24 @@ def load_voxtell_for_finetune(
     model_dir = model_dir_from_checkpoint(ckpt_path)
 
     network = _build_voxtell_network(model_dir)
-    embedding = _prompt_embedding(text, device=device, verbose=verbose)
+    alias_prompts = {
+        "lung tumor",
+        "lung cancer",
+        "lung lesion",
+        "lung nodule",
+    }
+    embedding = _prompt_embedding(
+        text,
+        device=device,
+        verbose=verbose,
+        allow_fallback=text.strip().lower() in alias_prompts,
+    )
     agentic = _is_agentic_voxtell_ckpt(ckpt_path)
     if load_weights and not agentic:
         _load_catalog_weights(network, ckpt_path, verbose=verbose)
-    model = _VoxTellBinarySeg(network, text_embedding=embedding)
+    model = _VoxTellBinarySeg(
+        network, text_embedding=embedding, device=device, verbose=verbose
+    )
     if load_weights and agentic:
         _load_state_into_module(model, ckpt_path, map_location=device, verbose=verbose)
     model = model.to(device)
@@ -143,7 +156,17 @@ def _load_catalog_weights(network, ckpt_path: Path, *, verbose: bool) -> None:
         )
 
 
-def _prompt_embedding(prompt: str, *, device, verbose: bool):
+_QWEN_PREDICTOR = None
+_DISK_EMBED_CACHE: dict[str, Any] | None = None
+
+
+def _prompt_embedding(
+    prompt: str,
+    *,
+    device,
+    verbose: bool,
+    allow_fallback: bool = True,
+):
     import numpy as np
     import torch
 
@@ -152,14 +175,25 @@ def _prompt_embedding(prompt: str, *, device, verbose: bool):
     )
 
     key = prompt.strip().lower()
-    bank_path = ensure_voxtell_embeddings(verbose=verbose, allow_download=True)
-    vec = None
-    if bank_path is not None:
+    vec = _disk_embedding(key)
+    bank_path = None if vec is not None else ensure_voxtell_embeddings(
+        verbose=verbose, allow_download=True
+    )
+    if vec is None and bank_path is not None:
         with np.load(str(bank_path), allow_pickle=False) as data:
             labels = [str(x).lower() for x in data["labels"]]
             embeddings = data["embeddings"]
         lookup = {lab: embeddings[i] for i, lab in enumerate(labels)}
-        for cand in (key, "lung tumor", "lung cancer", "lung lesion", "lung nodule"):
+        candidates = (key,)
+        if allow_fallback:
+            candidates = (
+                key,
+                "lung tumor",
+                "lung cancer",
+                "lung lesion",
+                "lung nodule",
+            )
+        for cand in candidates:
             if cand in lookup:
                 vec = np.asarray(lookup[cand], dtype=np.float32)
                 if cand != key:
@@ -171,11 +205,13 @@ def _prompt_embedding(prompt: str, *, device, verbose: bool):
                 break
     if vec is None:
         vec = _embed_with_qwen(key, device=device, verbose=verbose)
+        _store_disk_embedding(key, vec)
     tensor = torch.from_numpy(np.asarray(vec, dtype=np.float32)).view(1, 1, -1)
     return tensor
 
 
 def _embed_with_qwen(prompt: str, *, device, verbose: bool):
+    global _QWEN_PREDICTOR
     log(
         "[finetune] VoxTell prompt not in the embedding bank; "
         "loading Qwen3-Embedding-4B (large download / VRAM)…",
@@ -183,15 +219,81 @@ def _embed_with_qwen(prompt: str, *, device, verbose: bool):
     )
     from voxtell.inference.predictor import VoxTellPredictor
 
-    predictor = VoxTellPredictor(
-        device=device,
-        use_precomputed_embeddings=False,
-    )
-    emb = predictor.embed_text_prompts([prompt])
+    if _QWEN_PREDICTOR is None:
+        _QWEN_PREDICTOR = VoxTellPredictor(
+            device=device,
+            use_precomputed_embeddings=False,
+        )
+    emb = _QWEN_PREDICTOR.embed_text_prompts([prompt])
     return emb.detach().float().cpu().numpy().reshape(-1)
 
 
-def _VoxTellBinarySeg(network: Any, *, text_embedding) -> Any:
+def release_voxtell_text_encoder() -> None:
+    """Drop the Qwen encoder after unique prompts have been cached."""
+    global _QWEN_PREDICTOR
+    _QWEN_PREDICTOR = None
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _embed_cache_path() -> Path:
+    from agentic_radiogen.imaging.tumor_models.voxtell import cache_root
+
+    return cache_root() / "prompt_embed_cache.npz"
+
+
+def _disk_embedding(key: str):
+    import numpy as np
+
+    global _DISK_EMBED_CACHE
+    if _DISK_EMBED_CACHE is None:
+        _DISK_EMBED_CACHE = {}
+        path = _embed_cache_path()
+        if path.is_file():
+            try:
+                with np.load(str(path), allow_pickle=False) as data:
+                    labels = [str(x) for x in data["labels"]]
+                    embeddings = data["embeddings"]
+                _DISK_EMBED_CACHE = {
+                    lab: np.asarray(embeddings[i], dtype=np.float32)
+                    for i, lab in enumerate(labels)
+                }
+            except Exception:
+                _DISK_EMBED_CACHE = {}
+    return _DISK_EMBED_CACHE.get(key)
+
+
+def _store_disk_embedding(key: str, vec) -> None:
+    import numpy as np
+
+    global _DISK_EMBED_CACHE
+    if _DISK_EMBED_CACHE is None:
+        _disk_embedding(key)
+    assert _DISK_EMBED_CACHE is not None
+    _DISK_EMBED_CACHE[key] = np.asarray(vec, dtype=np.float32).reshape(-1)
+    path = _embed_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    labels = np.asarray(list(_DISK_EMBED_CACHE.keys()))
+    embeddings = np.stack(
+        [np.asarray(_DISK_EMBED_CACHE[lab], dtype=np.float32) for lab in labels],
+        axis=0,
+    )
+    np.savez(str(path), labels=labels, embeddings=embeddings)
+
+
+def _VoxTellBinarySeg(
+    network: Any,
+    *,
+    text_embedding,
+    device=None,
+    verbose: bool = True,
+    embed_fn=None,
+) -> Any:
     import torch
     import torch.nn as nn
 
@@ -202,11 +304,54 @@ def _VoxTellBinarySeg(network: Any, *, text_embedding) -> Any:
             super().__init__()
             self.voxtell = network
             self.register_buffer("text_embedding", text_embedding.float())
+            self._embed_device = device
+            self._verbose = bool(verbose)
+            self._embed_fn = embed_fn
+            self._embed_cache: dict[str, torch.Tensor] = {}
+            self._active_embedding: torch.Tensor | None = None
+
+        def set_prompt(self, prompt: str) -> None:
+            self.set_prompts([prompt])
+
+        def set_prompts(self, prompts) -> None:
+            texts = [str(p).strip() or "lung tumor" for p in prompts]
+            stacked = [self._embedding_for(text) for text in texts]
+            self._active_embedding = torch.cat(stacked, dim=0)
+
+        def precompute_prompts(self, prompts) -> None:
+            for prompt in prompts:
+                self._embedding_for(str(prompt).strip() or "lung tumor")
+            release_voxtell_text_encoder()
+
+        def _embedding_for(self, prompt: str) -> torch.Tensor:
+            key = prompt.strip().lower()
+            cached = self._embed_cache.get(key)
+            if cached is not None:
+                return cached
+            if self._embed_fn is not None:
+                tensor = self._embed_fn(prompt)
+            else:
+                device = self._embed_device
+                if device is None:
+                    device = self.text_embedding.device
+                tensor = _prompt_embedding(
+                    prompt,
+                    device=device,
+                    verbose=self._verbose,
+                    allow_fallback=False,
+                )
+            tensor = tensor.detach().float().view(1, 1, -1)
+            self._embed_cache[key] = tensor
+            return tensor
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if x.ndim != 5:
                 raise ValueError(f"Expected x (B,1,Z,Y,X); got {tuple(x.shape)}")
-            emb = self.text_embedding
+            emb = (
+                self._active_embedding
+                if self._active_embedding is not None
+                else self.text_embedding
+            )
             if emb.shape[0] != x.shape[0]:
                 emb = emb[:1].expand(x.shape[0], -1, -1)
             logits = self.voxtell(x, emb.to(device=x.device, dtype=x.dtype))

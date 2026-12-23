@@ -6,7 +6,12 @@ Code: GitHub ``microsoft/BiomedParse`` branch ``v2`` (Hydra configs + ``src/``).
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import os
+import shutil
+import subprocess
+import sys
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -26,6 +31,16 @@ _CODE_ZIP_URLS = (
 _CODE_DIR_NAMES = ("BiomedParse-2", "BiomedParse-v2", "BiomedParse")
 _MIN_CKPT_BYTES = 1_000_000
 _DOWNLOAD_TIMEOUT_S = 600
+# BiomedParse v2 dropped Detectron2 on 2026-09-09. Older cached trees still
+# import detectron2 from transformer_encoder_fpn.py, which Hydra reports as
+# "transformer_encoder_fpn is not importable".
+_RUNTIME_PACKAGES = (
+    ("hydra", "hydra-core"),
+    ("fvcore", "fvcore"),
+    ("timm", "timm"),
+    ("transformers", "transformers"),
+    ("safetensors", "safetensors"),
+)
 
 
 def cache_root() -> Path:
@@ -67,6 +82,9 @@ def biomedparse_checkpoint_path() -> Path | None:
     code = biomedparse_code_root()
     if code is not None:
         candidates.append(code / _CKPT_NAME)
+    cached = _hf_cached_checkpoint()
+    if cached is not None:
+        candidates.append(cached)
     for cand in candidates:
         if cand.is_file() and cand.stat().st_size >= _MIN_CKPT_BYTES:
             return cand
@@ -102,11 +120,27 @@ def ensure_biomedparse_v2(
     return code, ckpt
 
 
-def _code_ready(path: Path) -> bool:
+def _legacy_code_present(path: Path) -> bool:
     path = Path(path)
     return (path / "src" / "model" / "biomedparse_3D.py").is_file() and (
         path / "configs" / "model" / "biomedparse_3D.yaml"
     ).is_file()
+
+
+def _code_ready(path: Path) -> bool:
+    """True for current v2 source that no longer depends on Detectron2."""
+    path = Path(path)
+    if not _legacy_code_present(path):
+        return False
+    d2_compat = path / "src" / "model" / "d2_compat.py"
+    pixel = path / "src" / "model" / "pixel_decoder" / "transformer_encoder_fpn.py"
+    if not d2_compat.is_file() or not pixel.is_file():
+        return False
+    try:
+        text = pixel.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "detectron2" not in text
 
 
 def _code_candidates(root: Path) -> list[Path]:
@@ -134,11 +168,124 @@ def _find_code_root(dest: Path) -> Path | None:
     return None
 
 
+def _find_legacy_code_root(dest: Path) -> Path | None:
+    for cand in _code_candidates(dest):
+        if _legacy_code_present(cand) and not _code_ready(cand):
+            return cand
+    return None
+
+
+def _remove_stale_code(dest: Path, *, verbose: bool) -> None:
+    stale = _find_legacy_code_root(dest)
+    if stale is None:
+        return
+    log(
+        f"[seg-model] Replacing stale BiomedParse v2 source at {stale} "
+        "(pre-Detectron2-removal tree cannot import transformer_encoder_fpn)",
+        enabled=verbose,
+    )
+    dest_resolved = Path(dest).resolve()
+    stale_resolved = stale.resolve()
+    if stale_resolved == dest_resolved:
+        for child in list(stale.iterdir()):
+            if child.name == _CKPT_NAME:
+                continue
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        return
+    shutil.rmtree(stale)
+
+
+def ensure_biomedparse_runtime(*, verbose: bool = True, allow_install: bool = True) -> None:
+    missing = [
+        pip_name
+        for mod_name, pip_name in _RUNTIME_PACKAGES
+        if importlib.util.find_spec(mod_name) is None
+    ]
+    if not missing:
+        return
+    if not allow_install:
+        raise RuntimeError(
+            "BiomedParse v2 requires "
+            + ", ".join(missing)
+            + ". Install: pip install "
+            + " ".join(missing)
+        )
+    log(
+        "[seg-model] Installing BiomedParse v2 runtime packages: "
+        + " ".join(missing),
+        enabled=verbose,
+    )
+    subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
+    still_missing = [
+        pip_name
+        for mod_name, pip_name in _RUNTIME_PACKAGES
+        if importlib.util.find_spec(mod_name) is None
+    ]
+    if still_missing:
+        raise RuntimeError(
+            "BiomedParse v2 runtime packages still missing after install: "
+            + ", ".join(still_missing)
+        )
+
+
+def prepare_biomedparse_imports(code_root: Path) -> None:
+    """Put the v2 tree first on sys.path and drop a conflicting ``src`` package."""
+    root = str(Path(code_root).resolve())
+    if root in sys.path:
+        sys.path.remove(root)
+    sys.path.insert(0, root)
+    loaded = sys.modules.get("src")
+    loaded_file = str(getattr(loaded, "__file__", "") or "")
+    loaded_path = str(getattr(loaded, "__path__", [""])[0] if loaded is not None else "")
+    origin = loaded_file or loaded_path
+    if loaded is not None and origin and not Path(origin).resolve().is_relative_to(
+        Path(root)
+    ):
+        for name in [key for key in sys.modules if key == "src" or key.startswith("src.")]:
+            del sys.modules[name]
+
+
+def import_biomedparse_pixel_decoder(code_root: Path):
+    """Import the Hydra pixel-decoder target and raise the real error if it fails."""
+    prepare_biomedparse_imports(code_root)
+    try:
+        return importlib.import_module(
+            "src.model.pixel_decoder.transformer_encoder_fpn"
+        )
+    except Exception as exc:
+        pixel = (
+            Path(code_root)
+            / "src"
+            / "model"
+            / "pixel_decoder"
+            / "transformer_encoder_fpn.py"
+        )
+        hint = ""
+        if pixel.is_file() and "detectron2" in pixel.read_text(
+            encoding="utf-8", errors="replace"
+        ):
+            hint = (
+                " Cached source still imports detectron2. Delete "
+                f"{code_root} and rerun so the current v2 tree can download."
+            )
+        elif importlib.util.find_spec("fvcore") is None:
+            hint = " Install fvcore: pip install fvcore"
+        raise RuntimeError(
+            "BiomedParse v2 could not import "
+            "src.model.pixel_decoder.transformer_encoder_fpn "
+            f"from {code_root}: {type(exc).__name__}: {exc}.{hint}"
+        ) from exc
+
+
 def _download_code(dest: Path, *, verbose: bool) -> Path:
     existing = _find_code_root(dest)
     if existing is not None:
         log(f"[seg-model] Reusing BiomedParse v2 code → {existing}", enabled=verbose)
         return existing
+    _remove_stale_code(dest, verbose=verbose)
     log(
         "[seg-model] Downloading BiomedParse v2 source "
         "(github.com/microsoft/BiomedParse branch v2)…",
@@ -188,11 +335,100 @@ def _download_code_zip() -> bytes:
     ) from last_error
 
 
+def _hf_token() -> str | None:
+    for key in (
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "HUGGINGFACE_TOKEN",
+    ):
+        value = (os.environ.get(key) or "").strip()
+        if value:
+            return value
+    try:
+        from huggingface_hub import get_token
+
+        token = get_token()
+    except Exception:
+        token = None
+    token = (token or "").strip()
+    return token or None
+
+
+def _hf_cache_roots() -> list[Path]:
+    roots: list[Path] = []
+    for key in ("HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE"):
+        raw = (os.environ.get(key) or "").strip()
+        if raw:
+            roots.append(Path(raw).expanduser())
+    hf_home = (os.environ.get("HF_HOME") or "").strip()
+    if hf_home:
+        roots.append(Path(hf_home).expanduser() / "hub")
+    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        key = root.resolve() if root.exists() else root
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(root)
+    return out
+
+
+def _hf_cached_checkpoint() -> Path | None:
+    rel = Path("models--microsoft--BiomedParse") / "snapshots"
+    for hub in _hf_cache_roots():
+        snap = hub / rel
+        if not snap.is_dir():
+            continue
+        hits = sorted(snap.glob(f"*/{_CKPT_NAME}"))
+        for path in hits:
+            if path.is_file() and path.stat().st_size >= _MIN_CKPT_BYTES:
+                return path
+    return None
+
+
+def _gated_ckpt_error() -> FileNotFoundError:
+    token_state = "found" if _hf_token() else "missing"
+    return FileNotFoundError(
+        "BiomedParse v2 weights are gated on Hugging Face "
+        f"(token {token_state}). "
+        "Open https://huggingface.co/microsoft/BiomedParse , accept the "
+        "license / request access, then authenticate this machine with "
+        "HF_TOKEN or `hf auth login`. "
+        "Alternatively set AGENTIC_RADIOGEN_BIOMEDPARSE_CKPT to a local "
+        f"{_CKPT_NAME}."
+    )
+
+
+def _is_gated_hf_error(exc: Exception) -> bool:
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return (
+        "gatedrepo" in name
+        or "gated repo" in text
+        or "gatedrepoerror" in text
+        or "401" in text
+        or "403" in text
+        or "restricted" in text
+        or "authorized list" in text
+    )
+
+
 def _download_ckpt(dest: Path, *, verbose: bool) -> Path:
+    cached = _hf_cached_checkpoint()
+    if cached is not None:
+        log(f"[seg-model] Reusing Hugging Face cache checkpoint → {cached}", enabled=verbose)
+        return cached
+    token = _hf_token()
     log(
-        f"[seg-model] Downloading BiomedParse v2 checkpoint from HuggingFace {_HF_REPO}…",
+        f"[seg-model] Downloading BiomedParse v2 checkpoint from HuggingFace {_HF_REPO} "
+        f"(token={'yes' if token else 'no'})…",
         enabled=verbose,
     )
+    if not token:
+        raise _gated_ckpt_error()
     try:
         from huggingface_hub import hf_hub_download
     except ImportError as exc:
@@ -200,13 +436,19 @@ def _download_ckpt(dest: Path, *, verbose: bool) -> Path:
             "huggingface_hub is required to download BiomedParse v2 "
             "(pip install huggingface_hub)"
         ) from exc
-    path = Path(
-        hf_hub_download(
-            repo_id=_HF_REPO,
-            filename=_CKPT_NAME,
-            local_dir=str(dest),
+    try:
+        path = Path(
+            hf_hub_download(
+                repo_id=_HF_REPO,
+                filename=_CKPT_NAME,
+                local_dir=str(dest),
+                token=token,
+            )
         )
-    )
+    except Exception as exc:
+        if _is_gated_hf_error(exc):
+            raise _gated_ckpt_error() from exc
+        raise
     if not path.is_file() or path.stat().st_size < _MIN_CKPT_BYTES:
         raise FileNotFoundError(
             f"BiomedParse checkpoint download looks incomplete: {path}"

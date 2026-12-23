@@ -27,7 +27,15 @@ python scripts/finetune_segmentation.py \\
 # Foundation models (auto-download weights on first use):
 #   --model voxtell          DKFZ VoxTell (CVPR 2026); pip install voxtell
 #   --model biomedparse_v2   Microsoft BiomedParse v2
-# Optional prompts: AGENTIC_RADIOGEN_VOXTELL_PROMPT / AGENTIC_RADIOGEN_BIOMEDPARSE_PROMPT
+#     Weights are gated: accept https://huggingface.co/microsoft/BiomedParse
+#     then export HF_TOKEN (or hf auth login). Or set
+#     AGENTIC_RADIOGEN_BIOMEDPARSE_CKPT to a local biomedparse_v2.ckpt.
+#     Current v2 source needs hydra-core fvcore timm transformers safetensors.
+#     A cached pre-2026-09 tree that still imports detectron2 is refreshed automatically.
+# Optional default prompts: AGENTIC_RADIOGEN_VOXTELL_PROMPT / AGENTIC_RADIOGEN_BIOMEDPARSE_PROMPT
+# VoxTell / BiomedParse also take per-case prompts from shared NSCLC / LUAD / LUSC
+# fields (histology, T-stage, lobe/laterality when present). Fallback: "CT: lung tumor".
+# Custom VoxTell prompts need Qwen3-Embedding-4B the first time they are encoded.
 
 # ``--model nnunet`` auto-downloads Task006_Lung (Zenodo #4003545) into
 # data_cache/seg_models/nnunet_msd_lung/ on first use if weights are missing.

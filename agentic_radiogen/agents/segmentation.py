@@ -278,6 +278,7 @@ class SegmentationAgent:
         spacing_zyx: tuple[float, float, float] | None = None,
         force_model_id: str | None = None,
         force_seg_ckpt: str | Path | None = None,
+        patient_id: str | None = None,
     ) -> SegmentationResult:
         disease = (disease or "").strip() or "unknown"
         modality = (modality or "CT").strip().upper()
@@ -301,6 +302,8 @@ class SegmentationAgent:
                 spacing_zyx=spacing_zyx,
                 force_model_id=force_id,
                 verbose=self.verbose,
+                patient_id=patient_id,
+                disease=disease,
             )
             mask_b = np.asarray(mask, dtype=bool)
             if not mask_b.any():
