@@ -113,6 +113,45 @@ def test_biomedparse_checkpoint_finds_hf_hub_cache(tmp_path, monkeypatch) -> Non
     assert biomedparse_v2.biomedparse_checkpoint_path() == ckpt
 
 
+def test_biomedparse_runtime_repins_transformers_when_torch_is_hidden(
+    monkeypatch,
+) -> None:
+    from agentic_radiogen.imaging.tumor_models import biomedparse_v2
+
+    calls: list[list[str]] = []
+    state = {"disabled": True}
+
+    monkeypatch.setattr(
+        biomedparse_v2.importlib.util,
+        "find_spec",
+        lambda name: object(),
+    )
+    monkeypatch.setattr(
+        biomedparse_v2,
+        "transformers_disables_installed_torch",
+        lambda: state["disabled"],
+    )
+    monkeypatch.setattr(
+        biomedparse_v2,
+        "_transformers_torch_mismatch",
+        lambda: state["disabled"],
+    )
+    monkeypatch.setattr(biomedparse_v2, "_transformers_version", lambda: "5.2.0")
+    monkeypatch.setattr(biomedparse_v2, "_torch_version", lambda: "2.4.1+cu124")
+
+    def _fake_pip(cmd):
+        calls.append(list(cmd))
+        state["disabled"] = False
+        return 0
+
+    monkeypatch.setattr(biomedparse_v2.subprocess, "check_call", _fake_pip)
+    monkeypatch.delitem(biomedparse_v2.sys.modules, "transformers", raising=False)
+
+    biomedparse_v2.ensure_biomedparse_runtime(verbose=False, allow_install=True)
+    assert calls
+    assert "transformers==4.40.0" in calls[0]
+
+
 def test_biomedparse_gated_download_requires_token(tmp_path, monkeypatch) -> None:
     from agentic_radiogen.imaging.tumor_models import biomedparse_v2
 

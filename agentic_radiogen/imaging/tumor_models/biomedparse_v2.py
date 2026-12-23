@@ -7,6 +7,7 @@ Code: GitHub ``microsoft/BiomedParse`` branch ``v2`` (Hydra configs + ``src/``).
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import importlib.util
 import os
 import shutil
@@ -34,11 +35,14 @@ _DOWNLOAD_TIMEOUT_S = 600
 # BiomedParse v2 dropped Detectron2 on 2026-09-09. Older cached trees still
 # import detectron2 from transformer_encoder_fpn.py, which Hydra reports as
 # "transformer_encoder_fpn is not importable".
+# Official BiomedParse v2 inference pin. Transformers 5.x disables torch<2.6
+# and then raises "PyTorch is not installed" from the tokenizer.
+_BIOMEDPARSE_TRANSFORMERS = "transformers==4.40.0"
 _RUNTIME_PACKAGES = (
     ("hydra", "hydra-core"),
     ("fvcore", "fvcore"),
     ("timm", "timm"),
-    ("transformers", "transformers"),
+    ("transformers", _BIOMEDPARSE_TRANSFORMERS),
     ("safetensors", "safetensors"),
 )
 
@@ -204,31 +208,108 @@ def ensure_biomedparse_runtime(*, verbose: bool = True, allow_install: bool = Tr
         for mod_name, pip_name in _RUNTIME_PACKAGES
         if importlib.util.find_spec(mod_name) is None
     ]
-    if not missing:
-        return
-    if not allow_install:
-        raise RuntimeError(
-            "BiomedParse v2 requires "
-            + ", ".join(missing)
-            + ". Install: pip install "
-            + " ".join(missing)
+    if missing:
+        if not allow_install:
+            raise RuntimeError(
+                "BiomedParse v2 requires "
+                + ", ".join(missing)
+                + ". Install: pip install "
+                + " ".join(missing)
+            )
+        log(
+            "[seg-model] Installing BiomedParse v2 runtime packages: "
+            + " ".join(missing),
+            enabled=verbose,
         )
+        subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
+        still_missing = [
+            pip_name
+            for mod_name, pip_name in _RUNTIME_PACKAGES
+            if importlib.util.find_spec(mod_name) is None
+        ]
+        if still_missing:
+            raise RuntimeError(
+                "BiomedParse v2 runtime packages still missing after install: "
+                + ", ".join(still_missing)
+            )
+    _ensure_transformers_sees_torch(verbose=verbose, allow_install=allow_install)
+
+
+def _torch_version() -> str:
+    try:
+        import torch
+
+        return str(torch.__version__)
+    except Exception as exc:  # noqa: BLE001 — report the import failure
+        return f"unavailable ({exc})"
+
+
+def _transformers_version() -> str:
+    try:
+        return importlib.metadata.version("transformers")
+    except importlib.metadata.PackageNotFoundError:
+        return "missing"
+
+
+def transformers_disables_installed_torch() -> bool:
+    """True when torch imports but this transformers build refuses to use it."""
+    try:
+        import torch  # noqa: F401
+    except Exception:
+        return False
+    try:
+        from transformers.utils import is_torch_available
+    except Exception:
+        return False
+    return not bool(is_torch_available())
+
+
+def _transformers_torch_mismatch() -> bool:
+    """Detect Transformers 5.x + torch<2.6 before importing transformers."""
+    tf_ver = _transformers_version()
+    torch_ver = _torch_version()
+    if tf_ver == "missing" or torch_ver.startswith("unavailable"):
+        return False
+    try:
+        from packaging.version import Version
+
+        tf_major = Version(tf_ver.split("+")[0]).major
+        torch_base = Version(torch_ver.split("+")[0])
+    except Exception:
+        return transformers_disables_installed_torch()
+    return tf_major >= 5 and torch_base < Version("2.6.0")
+
+
+def _ensure_transformers_sees_torch(*, verbose: bool, allow_install: bool) -> None:
+    already_imported = "transformers" in sys.modules
+    if not _transformers_torch_mismatch() and not (
+        already_imported and transformers_disables_installed_torch()
+    ):
+        return
+    detail = (
+        f"transformers {_transformers_version()} reports PyTorch unavailable, "
+        f"but torch {_torch_version()} is installed. Transformers 5.x disables "
+        "torch<2.6 and BiomedParse then fails in the tokenizer with "
+        "'PyTorch is not installed'. "
+        f"Install {_BIOMEDPARSE_TRANSFORMERS} and rerun."
+    )
+    if not allow_install:
+        raise RuntimeError(detail)
     log(
-        "[seg-model] Installing BiomedParse v2 runtime packages: "
-        + " ".join(missing),
+        "[seg-model] "
+        + detail
+        + f" Installing {_BIOMEDPARSE_TRANSFORMERS}…",
         enabled=verbose,
     )
-    subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
-    still_missing = [
-        pip_name
-        for mod_name, pip_name in _RUNTIME_PACKAGES
-        if importlib.util.find_spec(mod_name) is None
-    ]
-    if still_missing:
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", _BIOMEDPARSE_TRANSFORMERS]
+    )
+    if already_imported:
         raise RuntimeError(
-            "BiomedParse v2 runtime packages still missing after install: "
-            + ", ".join(still_missing)
+            detail + " Transformers was already imported in this process; rerun."
         )
+    if _transformers_torch_mismatch() or transformers_disables_installed_torch():
+        raise RuntimeError(detail)
 
 
 def prepare_biomedparse_imports(code_root: Path) -> None:

@@ -30,7 +30,8 @@ python scripts/finetune_segmentation.py \\
 #     Weights are gated: accept https://huggingface.co/microsoft/BiomedParse
 #     then export HF_TOKEN (or hf auth login). Or set
 #     AGENTIC_RADIOGEN_BIOMEDPARSE_CKPT to a local biomedparse_v2.ckpt.
-#     Current v2 source needs hydra-core fvcore timm transformers safetensors.
+#     Current v2 source needs hydra-core fvcore timm transformers==4.40.0 safetensors.
+#     Transformers 5.x disables torch<2.6 and the tokenizer then claims PyTorch is missing.
 #     A cached pre-2026-09 tree that still imports detectron2 is refreshed automatically.
 # Optional default prompts: AGENTIC_RADIOGEN_VOXTELL_PROMPT / AGENTIC_RADIOGEN_BIOMEDPARSE_PROMPT
 # VoxTell / BiomedParse also take per-case prompts from shared NSCLC / LUAD / LUSC
