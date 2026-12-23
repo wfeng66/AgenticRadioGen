@@ -64,6 +64,82 @@ def test_biomedparse_binary_wrapper_emits_two_class_logits() -> None:
     assert tuple(y.shape) == (1, 2, 3, 8, 8)
 
 
+def test_biomedparse_unfrozen_encoder_checkpoints_one_slice() -> None:
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
+    from agentic_radiogen.imaging.tumor_models.finetune.biomedparse_weights import (
+        _BiomedParseBinarySeg,
+    )
+
+    calls: list[int] = []
+
+    class DummyHead(nn.Module):
+        def encode_prompts(self, text, eval=True):
+            del text, eval
+            return {
+                "num_prompts": torch.tensor([1]),
+                "grounding_tokens": torch.zeros(2, 1, 4),
+                "class_emb": torch.zeros(1, 4),
+            }
+
+        def forward(self, image_features, prompt_features):
+            del prompt_features
+            b = int(image_features.shape[0])
+            h, w = int(image_features.shape[-2]), int(image_features.shape[-1])
+            feat = image_features.mean(dim=1, keepdim=True)
+            return {"pred_gmasks": feat.expand(b, 3, h, w)}
+
+    class DummyBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 3, kernel_size=1)
+            self.use_checkpoint = False
+
+        def forward(self, x):
+            calls.append(int(x.shape[0]))
+            return self.conv(x)
+
+    class DummyNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sem_seg_head = DummyHead()
+            self.backbone = DummyBackbone()
+            self.pixel_mean = torch.zeros(1, 3, 1, 1)
+            self.pixel_std = torch.ones(1, 3, 1, 1)
+            self.edge_queries = 0
+            self.convolute_outputs = False
+
+    net = DummyNet()
+    model = _BiomedParseBinarySeg(net, prompt="lung tumor")
+    model.slice_batch_size = 2
+    model.train_slice_batch_size = 1
+    x = torch.rand(1, 1, 3, 8, 8) * 255.0
+
+    for p in net.backbone.parameters():
+        p.requires_grad = False
+    model.train()
+    model(x)
+    assert calls == [2, 1]
+    assert net.backbone.use_checkpoint is False
+
+    for p in net.backbone.parameters():
+        p.requires_grad = True
+    calls.clear()
+    model.train()
+    y = model(x)
+    assert calls == [1, 1, 1]
+    assert net.backbone.use_checkpoint is True
+    y[:, 1].sum().backward()
+    assert net.backbone.conv.weight.grad is not None
+
+    calls.clear()
+    model.eval()
+    with torch.no_grad():
+        model(x)
+    assert calls == [2, 1]
+    assert net.backbone.use_checkpoint is False
+
+
 def _write_fake_biomedparse_code(root) -> None:
     (root / "src" / "model" / "pixel_decoder").mkdir(parents=True)
     (root / "src" / "model" / "biomedparse_3D.py").write_text("# stub\n", encoding="utf-8")

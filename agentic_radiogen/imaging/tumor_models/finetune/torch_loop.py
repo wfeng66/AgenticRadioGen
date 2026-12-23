@@ -728,6 +728,9 @@ def run_torch_finetune(
         if encoder_frozen and epoch == freeze_epochs + 1:
             n_unfroze = set_encoder_trainable(model, trainable=True)
             encoder_frozen = False
+            del optim
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             optim = _make_optim()
             # Keep cosine schedule aligned with remaining epochs.
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(

@@ -17,6 +17,9 @@ from agentic_radiogen.util.progress import log
 # so the shared 3D train loop stays within typical GPU memory.
 _BIOMEDPARSE_PATCH = (16, 512, 512)
 _SLICE_BATCH = 4
+# After the encoder unfreezes, FocalNet stores 512x512 activations. One slice
+# per train step plus activation checkpointing keeps that graph inside ~48 GB.
+_TRAIN_SLICE_BATCH = 1
 
 
 def load_biomedparse_for_finetune(
@@ -125,7 +128,9 @@ def _BiomedParseBinarySeg(network: Any, *, prompt: str) -> Any:
             self.biomedparse = network
             self.prompt = str(prompt)
             self.slice_batch_size = int(_SLICE_BATCH)
+            self.train_slice_batch_size = int(_TRAIN_SLICE_BATCH)
             self._batch_prompts: list[str] | None = None
+            self._mem_logged = False
 
         def set_prompt(self, prompt: str) -> None:
             self.set_prompts([prompt])
@@ -139,6 +144,19 @@ def _BiomedParseBinarySeg(network: Any, *, prompt: str) -> Any:
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if x.ndim != 5:
                 raise ValueError(f"Expected x (B,1,Z,Y,X); got {tuple(x.shape)}")
+            train_encoder = bool(
+                self.training
+                and torch.is_grad_enabled()
+                and _backbone_requires_grad(self.biomedparse)
+            )
+            _set_backbone_activation_checkpoint(self.biomedparse, train_encoder)
+            if train_encoder and not self._mem_logged:
+                log(
+                    "[finetune] BiomedParse encoder training uses slice batch "
+                    f"{self.train_slice_batch_size} and activation checkpointing",
+                    enabled=True,
+                )
+                self._mem_logged = True
             outs: list[torch.Tensor] = []
             for i in range(int(x.shape[0])):
                 prompt = self.prompt
@@ -147,6 +165,42 @@ def _BiomedParseBinarySeg(network: Any, *, prompt: str) -> Any:
                 fg = self._forward_volume(x[i, 0], prompt=prompt)
                 outs.append(torch.cat([-fg, fg], dim=0).unsqueeze(0))
             return torch.cat(outs, dim=0)
+
+        def _slice_step(self) -> int:
+            if self.training and torch.is_grad_enabled() and _backbone_requires_grad(
+                self.biomedparse
+            ):
+                return max(1, int(self.train_slice_batch_size))
+            return max(1, int(self.slice_batch_size))
+
+        def _predict_chunk(
+            self,
+            sl: torch.Tensor,
+            grounding_tokens: torch.Tensor,
+            class_emb: torch.Tensor,
+            prompt_features: dict[str, Any],
+        ) -> torch.Tensor:
+            net = self.biomedparse
+            sl = (sl - net.pixel_mean.mean()) / net.pixel_std.mean()
+            feats = dict(prompt_features)
+            feats["grounding_tokens"] = grounding_tokens
+            feats["class_emb"] = class_emb
+            embedding = net.backbone(sl)
+            outputs = net.sem_seg_head.forward(
+                image_features=embedding, prompt_features=feats
+            )
+            pred = outputs["pred_gmasks"]
+            edge_q = int(getattr(net, "edge_queries", 0) or 0)
+            if edge_q > 0:
+                pred = pred[:, :-edge_q]
+            if bool(getattr(net, "convolute_outputs", False)):
+                sl_rep = sl.repeat_interleave(
+                    feats["num_prompts"][: int(sl.shape[0])].to(sl.device), dim=0
+                )
+                pred = net.convolution_procedure(sl_rep, pred)
+            else:
+                pred = pred.mean(dim=1, keepdim=True)
+            return pred
 
         def _forward_volume(self, vol: torch.Tensor, *, prompt: str | None = None) -> torch.Tensor:
             # vol: (Z,Y,X) intensities in BiomedParse [0, 255] scale.
@@ -161,44 +215,50 @@ def _BiomedParseBinarySeg(network: Any, *, prompt: str) -> Any:
                 )
 
             net = self.biomedparse
-            prompt_features = net.sem_seg_head.encode_prompts(
-                text=[prompt or self.prompt], eval=not self.training
-            )
+            # Prompts are conditioning. Keep the language encoder out of the
+            # segmentation graph so unfrozen FocalNet activations fit in memory.
+            with torch.no_grad():
+                prompt_features = net.sem_seg_head.encode_prompts(
+                    text=[prompt or self.prompt], eval=not self.training
+                )
+            prompt_features = _detach_prompt_features(prompt_features)
             n_slices = int(rgb.shape[0])
             p = int(prompt_features["num_prompts"][0])
             base_tokens = prompt_features["grounding_tokens"]
             base_class = prompt_features["class_emb"]
+            slice_step = self._slice_step()
+            use_ckpt = bool(
+                self.training
+                and torch.is_grad_enabled()
+                and _backbone_requires_grad(net)
+            )
             masks: list[torch.Tensor] = []
             start = 0
             while start < n_slices:
-                end = min(start + self.slice_batch_size, n_slices)
+                end = min(start + slice_step, n_slices)
                 sl = rgb[start:end]
-                sl = (sl - net.pixel_mean.mean()) / net.pixel_std.mean()
-                feats = dict(prompt_features)
                 bs = end - start
-                feats["grounding_tokens"] = base_tokens.repeat(1, bs, 1)
-                feats["class_emb"] = base_class.repeat(bs, 1)
-                if bs < self.slice_batch_size:
-                    np_ = bs * p
-                    feats["grounding_tokens"] = feats["grounding_tokens"][:, :np_]
-                    feats["class_emb"] = feats["class_emb"][:np_]
-                embedding = net.backbone(sl)
-                outputs = net.sem_seg_head.forward(
-                    image_features=embedding, prompt_features=feats
-                )
-                pred = outputs["pred_gmasks"]
-                edge_q = int(getattr(net, "edge_queries", 0) or 0)
-                if edge_q > 0:
-                    pred = pred[:, :-edge_q]
-                if bool(getattr(net, "convolute_outputs", False)):
-                    sl_rep = sl.repeat_interleave(
-                        feats["num_prompts"][:bs].to(sl.device), dim=0
+                grounding = base_tokens.repeat(1, bs, 1)
+                class_emb = base_class.repeat(bs, 1)
+                if bs < slice_step:
+                    n_tok = bs * p
+                    grounding = grounding[:, :n_tok]
+                    class_emb = class_emb[:n_tok]
+                if use_ckpt:
+                    pred = torch.utils.checkpoint.checkpoint(
+                        self._predict_chunk,
+                        sl,
+                        grounding,
+                        class_emb,
+                        prompt_features,
+                        use_reentrant=False,
                     )
-                    pred = net.convolution_procedure(sl_rep, pred)
                 else:
-                    pred = pred.mean(dim=1, keepdim=True)
+                    pred = self._predict_chunk(
+                        sl, grounding, class_emb, prompt_features
+                    )
                 masks.append(pred)
-                start += self.slice_batch_size
+                start += slice_step
 
             pred_gmasks = torch.cat(masks, dim=0)  # D, 1, h, w
             pred_gmasks = pred_gmasks.view(n_slices, p, pred_gmasks.shape[-2], pred_gmasks.shape[-1])
@@ -212,6 +272,38 @@ def _BiomedParseBinarySeg(network: Any, *, prompt: str) -> Any:
             return fg
 
     return BiomedParseBinarySeg()
+
+
+def _backbone_requires_grad(net: Any) -> bool:
+    backbone = getattr(net, "backbone", None)
+    if backbone is None:
+        return False
+    return any(p.requires_grad for p in backbone.parameters())
+
+
+def _set_backbone_activation_checkpoint(net: Any, enabled: bool) -> int:
+    """Turn FocalNet block checkpointing on only while the encoder trains."""
+    backbone = getattr(net, "backbone", None)
+    if backbone is None:
+        return 0
+    n = 0
+    for mod in backbone.modules():
+        if hasattr(mod, "use_checkpoint"):
+            mod.use_checkpoint = bool(enabled)
+            n += 1
+    return n
+
+
+def _detach_prompt_features(features: Any) -> Any:
+    if isinstance(features, dict):
+        return {k: _detach_prompt_features(v) for k, v in features.items()}
+    if isinstance(features, (list, tuple)):
+        seq = [_detach_prompt_features(v) for v in features]
+        return type(features)(seq)
+    detach = getattr(features, "detach", None)
+    if callable(detach):
+        return detach()
+    return features
 
 
 def _is_agentic_biomedparse_ckpt(path: Path) -> bool:
