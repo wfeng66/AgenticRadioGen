@@ -51,6 +51,8 @@ class FineTuneConfig:
     cut_ratio: float = 0.35
     # LoRA rank; None / omitted = full fine-tune of unfrozen weights.
     lora_rank: int | None = None
+    # Skip per-case text prompts; VoxTell / BiomedParse use the default prompt.
+    no_prompt: bool = False
     extra: dict[str, str] = field(default_factory=dict)
 
 

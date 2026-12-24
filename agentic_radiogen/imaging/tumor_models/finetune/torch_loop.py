@@ -238,6 +238,7 @@ def run_torch_finetune(
             "freeze_epochs": int(getattr(cfg, "freeze_epochs", 10) or 0),
             "augm": bool(getattr(cfg, "augm", False)),
             "lora_rank": getattr(cfg, "lora_rank", None),
+            "no_prompt": bool(getattr(cfg, "no_prompt", False)),
             "split_log": str(split_log) if mode == "evl" else None,
             "pretrained_catalog": str(catalog),
             "train_init": str(init_path),
@@ -292,6 +293,7 @@ def run_torch_finetune(
         f"{'no_tune=1 ' if no_tune else ''}"
         f"device={device} monai={monai_ver} epochs={cfg.epochs} "
         f"freeze={freeze_epochs} augm={use_augm} "
+        f"no_prompt={bool(getattr(cfg, 'no_prompt', False))} "
         f"n_train={len(train_cases)} n_eval={len(eval_cases)}",
         enabled=True,
     )
@@ -420,6 +422,7 @@ def run_torch_finetune(
         cases,
         allow_download=bool(cfg.allow_download),
         work_dir=work,
+        enabled=not bool(getattr(cfg, "no_prompt", False)),
     )
     _prepare_prompt_model(model, case_prompts)
 
@@ -1002,7 +1005,15 @@ def _case_prompts_for_model(
     *,
     allow_download: bool,
     work_dir: Path,
+    enabled: bool = True,
 ) -> dict[str, str] | None:
+    if not enabled:
+        log(
+            "[finetune] --no-prompt: per-case prompts off; "
+            "using the original default model prompt",
+            enabled=True,
+        )
+        return None
     if not callable(getattr(model, "set_prompts", None)):
         return None
     from agentic_radiogen.agents.seg_prompt import SegPromptAgent

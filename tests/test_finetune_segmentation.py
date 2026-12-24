@@ -883,6 +883,7 @@ def test_cli_freeze_and_augm_defaults() -> None:
     assert args.freeze == 10
     assert args.augm is False
     assert args.no_tune is False
+    assert args.no_prompt is False
     assert args.split_log is None
     args2 = p.parse_args(
         [
@@ -896,6 +897,7 @@ def test_cli_freeze_and_augm_defaults() -> None:
             "0",
             "--augm",
             "--no-tune",
+            "--no-prompt",
             "--split-log",
             "outputs/split.json",
         ]
@@ -903,6 +905,7 @@ def test_cli_freeze_and_augm_defaults() -> None:
     assert args2.freeze == 0
     assert args2.augm is True
     assert args2.no_tune is True
+    assert args2.no_prompt is True
     assert args2.split_log == Path("outputs/split.json")
 
 

@@ -36,6 +36,7 @@ python scripts/finetune_segmentation.py \\
 # Optional default prompts: AGENTIC_RADIOGEN_VOXTELL_PROMPT / AGENTIC_RADIOGEN_BIOMEDPARSE_PROMPT
 # VoxTell / BiomedParse also take per-case prompts from shared NSCLC / LUAD / LUSC
 # fields (histology, T-stage, lobe/laterality when present). Fallback: "CT: lung tumor".
+# Pass --no-prompt to skip per-case prompts and fine-tune with that original default.
 # Custom VoxTell prompts need Qwen3-Embedding-4B the first time they are encoded.
 
 # ``--model nnunet`` auto-downloads Task006_Lung (Zenodo #4003545) into
@@ -250,6 +251,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable organ FOV crop; feed the full cached CT FOV to the model.",
     )
     p.add_argument(
+        "--no-prompt",
+        action="store_true",
+        help=(
+            "Turn per-case text prompts off. VoxTell and BiomedParse then "
+            "fine-tune with the original default prompt "
+            "('lung tumor', or AGENTIC_RADIOGEN_VOXTELL_PROMPT / "
+            "AGENTIC_RADIOGEN_BIOMEDPARSE_PROMPT). Models without text "
+            "prompts are unchanged."
+        ),
+    )
+    p.add_argument(
         "--no-download",
         action="store_true",
         help=(
@@ -325,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         organ_cut=not bool(args.no_organ_cut),
         cut_ratio=float(args.cut_ratio),
         lora_rank=(int(args.lora) if args.lora is not None else None),
+        no_prompt=bool(args.no_prompt),
     )
     if cfg.lora_rank is not None and int(cfg.lora_rank) < 1:
         parser.error("--lora rank must be an integer >= 1")

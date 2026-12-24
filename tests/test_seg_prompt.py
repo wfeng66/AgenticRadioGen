@@ -227,3 +227,40 @@ def test_train_one_epoch_keeps_image_gradient() -> None:
     ]
     assert metrics["loss"] > 0.0
     assert model.scale.grad is not None
+
+
+def test_no_prompt_skips_per_case_prompt_collection(tmp_path: Path, monkeypatch) -> None:
+    from agentic_radiogen.imaging.tumor_models.finetune.base import CasePair
+    from agentic_radiogen.imaging.tumor_models.finetune.torch_loop import (
+        _case_prompts_for_model,
+    )
+
+    class PromptModel:
+        def set_prompts(self, prompts) -> None:
+            del prompts
+
+    called = {"n": 0}
+
+    def _boom(*_args, **_kwargs):
+        called["n"] += 1
+        raise AssertionError("SegPromptAgent should not run with --no-prompt")
+
+    monkeypatch.setattr(
+        "agentic_radiogen.agents.seg_prompt.SegPromptAgent",
+        _boom,
+    )
+    case = CasePair(
+        case_id="R01-001",
+        image=tmp_path / "image.nii.gz",
+        label=tmp_path / "label.nii.gz",
+    )
+    prompts = _case_prompts_for_model(
+        PromptModel(),
+        [case],
+        allow_download=False,
+        work_dir=tmp_path,
+        enabled=False,
+    )
+    assert prompts is None
+    assert called["n"] == 0
+    assert not (tmp_path / "seg_prompts.json").exists()
